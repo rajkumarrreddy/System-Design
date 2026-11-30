@@ -1,0 +1,4025 @@
+# Caching Strategies and Redis Architecture
+
+## 1. What is Caching?
+
+Caching means storing frequently accessed or expensive-to-compute data in a faster storage layer so future requests do not have to repeat the original expensive operation.
+
+Without cache:
+
+```text
+User
+ ↓
+Application
+ ↓
+Database
+```
+
+With cache:
+
+```text
+User
+ ↓
+Application
+ ↓
+Cache
+ ↓ only on miss
+Database
+```
+
+Caching trades:
+
+- Memory
+- Coordination complexity
+- Potential stale data
+
+for:
+
+- Lower latency
+- Lower database load
+- Lower infrastructure cost
+- Better user experience
+- Better resilience
+- Higher scalability
+
+---
+
+# 2. Why Caching Matters
+
+## Latency
+
+Illustrative latency numbers:
+
+| Operation | Approximate Time |
+|---|---:|
+| Memory access | ~100 ns |
+| SSD access | ~150 µs |
+| Network request | ~50 ms+ |
+
+The exact values depend on hardware and infrastructure.
+
+The important idea is:
+
+> Accessing memory is dramatically faster than repeatedly accessing disk or another server over a network.
+
+Caching therefore avoids:
+
+- Repeated database queries
+- Repeated computation
+- Repeated disk access
+- Repeated API calls
+- Repeated network transfers
+
+---
+
+# 3. Benefits of Caching
+
+## Performance
+
+Frequently requested data can be returned from memory instead of repeating expensive work.
+
+## Cost
+
+Caching reduces:
+
+- Database queries
+- Database CPU
+- Network calls
+- Origin bandwidth
+- Repeated computations
+
+## User Experience
+
+Lower response times generally produce faster applications.
+
+## Database Offloading
+
+Frequently repeated reads can be served by cache so the database can focus on:
+
+- Writes
+- Uncached queries
+- Transactions
+- Consistency
+
+## Resilience
+
+Previously cached data may sometimes be returned when an underlying service is temporarily unavailable.
+
+## Scalability
+
+Caching acts as a scalability multiplier.
+
+Instead of:
+
+```text
+1,000,000 Requests
+        ↓
+    Database
+```
+
+we might have:
+
+```text
+1,000,000 Requests
+        ↓
+       Cache
+        ↓
+Only Misses Reach Database
+```
+
+---
+
+# 4. Cache Hit
+
+A cache hit occurs when the requested value already exists in cache.
+
+```text
+Request
+   ↓
+Check Cache
+   ↓
+Value Found
+   ↓
+Return Value
+```
+
+The database does not need to be queried.
+
+---
+
+# 5. Cache Miss
+
+A cache miss happens when the required value is not available in cache.
+
+Reasons include:
+
+- Key not present
+- Value expired
+- Value was invalidated
+- Cache restarted
+- Cache eviction occurred
+
+Flow:
+
+```text
+Request
+   ↓
+Check Cache
+   ↓
+MISS
+   ↓
+Database
+   ↓
+Get Value
+   ↓
+Store in Cache
+   ↓
+Return Value
+```
+
+The additional work required after a cache miss is often called the:
+
+> Miss Penalty
+
+---
+
+# 6. Cache Hit Ratio
+
+Hit ratio measures what percentage of requests are successfully served by cache.
+
+Example:
+
+```text
+Total Requests = 10,000
+
+Cache Hits = 9,000
+Cache Misses = 1,000
+```
+
+Hit ratio:
+
+```text
+9000 / 10000 = 90%
+```
+
+But a high hit ratio does NOT automatically mean the cache design is healthy.
+
+A cache can still have:
+
+- Stale values
+- Hot keys
+- Poor invalidation
+- Dangerous cold-start behavior
+- High miss penalties
+
+---
+
+# 7. Cache Hierarchy
+
+Modern applications commonly have several caching layers.
+
+```text
+User
+  ↓
+Browser Cache
+  ↓
+CDN / Edge Cache
+  ↓
+Application Cache
+  ↓
+Database Cache
+  ↓
+Database / Storage
+```
+
+Each successful layer reduces the traffic reaching the next layer.
+
+---
+
+# 8. Browser Cache
+
+The browser stores reusable content directly on the user's device.
+
+Common examples:
+
+- Images
+- JavaScript
+- CSS
+- Fonts
+- Static assets
+
+Flow:
+
+```text
+Browser
+   ↓
+Is Asset Cached?
+   ↓
+YES → Use Local Copy
+
+NO
+ ↓
+Download Asset
+ ↓
+Store Locally
+```
+
+## Advantages
+
+- Very low latency
+- Can avoid network traffic
+- Reduces CDN/origin bandwidth
+
+## Risk
+
+Old content can remain on the user's device.
+
+One solution is versioned URLs.
+
+Example:
+
+```text
+app-v1.js
+```
+
+After modification:
+
+```text
+app-v2.js
+```
+
+This allows static assets to have long cache lifetimes while still supporting updates.
+
+---
+
+# 9. CDN / Edge Cache
+
+A CDN stores content on geographically distributed edge servers.
+
+Flow:
+
+```text
+User
+ ↓
+Nearby CDN Server
+ ↓
+Origin Server
+```
+
+Best suited for:
+
+- Images
+- Videos
+- JavaScript
+- CSS
+- Downloads
+- Static content
+- Public globally reused content
+
+Benefits:
+
+- Reduced geographic latency
+- Reduced origin traffic
+- Reduced bandwidth
+- Better global scalability
+
+The first request from a region may reach the origin.
+
+Later users near that edge may receive the cached copy.
+
+---
+
+# 10. Application-Level Cache
+
+An application-level cache sits between backend services and databases or expensive computations.
+
+Typical architecture:
+
+```text
+Client
+  ↓
+Backend Application
+  ↓
+Redis / Cache
+  ↓
+Database
+```
+
+Possible cached values:
+
+- User profiles
+- Product details
+- Query results
+- Search results
+- Recommendations
+- Sessions
+- Counters
+- Feed IDs
+- Computed values
+- Intermediate results
+
+Common technologies include Redis and Memcached.
+
+---
+
+# 11. Database-Level Cache
+
+Databases themselves keep frequently accessed data in memory.
+
+Examples include:
+
+- Hot data pages
+- Buffer caches
+- Materialized views
+- Precomputed results
+
+Database caching can reduce disk access.
+
+However, it does not eliminate:
+
+- Database CPU usage
+- Database connection limits
+- Query-processing overhead
+- Concurrency limits
+
+Therefore:
+
+> Application caching and database caching solve different bottlenecks.
+
+---
+
+# 12. Layered Cache Hit Ratio
+
+Suppose:
+
+```text
+Browser Hit Rate = 60%
+CDN Hit Rate = 80% of remaining requests
+Application Cache Hit Rate = 90% of remaining requests
+```
+
+Start with:
+
+```text
+100%
+```
+
+Browser handles 60%.
+
+Remaining:
+
+```text
+40%
+```
+
+CDN handles 80% of that.
+
+Remaining:
+
+```text
+40% × 20% = 8%
+```
+
+Application cache handles 90% of those requests.
+
+Remaining:
+
+```text
+8% × 10% = 0.8%
+```
+
+So only about:
+
+```text
+0.8%
+```
+
+of original requests reach the origin.
+
+That is approximately:
+
+```text
+1 request out of every 125
+```
+
+This shows why multiple caching layers have a multiplicative effect.
+
+---
+
+# 13. What Should We Cache?
+
+Good cache candidates typically have high reuse or high computation cost.
+
+## Good Candidates
+
+- Frequently accessed data
+- Expensive database query results
+- Expensive calculations
+- Static assets
+- Popular pages
+- Recommendations
+- Search results
+- Timelines
+- Product details
+- Precomputed results
+- Fallback results
+
+---
+
+# 14. What Should We Avoid Caching?
+
+Be careful with:
+
+- Financially critical data
+- Security-sensitive values
+- Very frequently changing data
+- Rarely requested data
+- Very large low-reuse objects
+- Values requiring source verification for every decision
+
+The most important question is not:
+
+```text
+Can this be cached?
+```
+
+Instead ask:
+
+```text
+How stale can this value safely become?
+```
+
+---
+
+# 15. Cache Granularity
+
+Cache granularity means deciding how much information one cache entry represents.
+
+Common choices:
+
+- Whole page
+- Query result
+- Business object
+- Individual fields
+- Computed value
+- Intermediate processing result
+
+---
+
+# 16. Whole-Page Cache
+
+Example:
+
+```text
+homepage → Complete HTML
+```
+
+Advantages:
+
+- High reuse
+- Very fast reads
+
+Disadvantage:
+
+- Small changes can require broad invalidation
+
+---
+
+# 17. Query-Result Cache
+
+Example:
+
+```text
+search:laptops:brand:dell:max-price:50000
+```
+
+Useful when the same expensive search is executed repeatedly.
+
+Important:
+
+> The cache key must include every input that changes the result.
+
+---
+
+# 18. Object Cache
+
+Example:
+
+```text
+user:123
+```
+
+could contain:
+
+```text
+Name
+Email
+Profile Picture
+City
+Country
+```
+
+Useful when the entire business object is frequently accessed.
+
+---
+
+# 19. Field-Level Cache
+
+Instead of replacing an entire object, individual fields can be fetched or changed.
+
+Example:
+
+```text
+user:123
+
+name    → Raj
+city    → Hyderabad
+country → India
+```
+
+Redis hashes are useful here.
+
+---
+
+# 20. Computed-Value Cache
+
+Suppose recommendations are expensive to calculate.
+
+Instead of repeatedly calculating:
+
+```text
+calculateRecommendations(user123)
+```
+
+we may store:
+
+```text
+recommendations:user123
+```
+
+The result can be reused until it expires or becomes invalid.
+
+---
+
+# 21. Cache-Aside Pattern
+
+Cache-aside is one of the most common application caching patterns.
+
+The application controls both the database and cache.
+
+Read flow:
+
+```text
+Request
+   ↓
+Check Cache
+   ↓
+Is Value Present?
+   ↓
+YES ─────────→ Return Value
+   ↓
+  NO
+   ↓
+Query Database
+   ↓
+Get Value
+   ↓
+Store in Cache
+   ↓
+Return Value
+```
+
+Pseudo logic:
+
+```text
+value = cache.get(key)
+
+if value exists:
+    return value
+
+value = database.get(key)
+
+cache.set(key, value)
+
+return value
+```
+
+---
+
+# 22. Why Cache-Aside is Useful
+
+Cache-aside populates cache based on actual demand.
+
+Suppose database contains:
+
+```text
+1,000,000 products
+```
+
+but users frequently request only:
+
+```text
+20,000 products
+```
+
+There is usually no reason to cache all 1,000,000.
+
+Cache-aside naturally keeps frequently requested data hot.
+
+---
+
+# 23. Lazy Loading
+
+Cache-aside commonly uses lazy loading.
+
+Data enters the cache when someone actually requests it.
+
+Example:
+
+```text
+GET product:500
+```
+
+Cache:
+
+```text
+MISS
+```
+
+Application queries database:
+
+```text
+Database → product:500
+```
+
+Then stores:
+
+```text
+Cache → product:500
+```
+
+Future requests can use the cached value.
+
+## Advantages
+
+- Only requested data is cached
+- Cache adapts to demand
+- Avoids loading complete datasets
+
+## Disadvantages
+
+- First request is slower
+- Cold caches create many misses
+- Hot expired values can create thundering herd
+
+---
+
+# 24. Cache Misses Are Normal
+
+A cache miss is not necessarily an error.
+
+A production cache design must expect:
+
+- Empty caches
+- Expired entries
+- Evictions
+- Cache restarts
+- Newly requested data
+- Invalidated data
+
+The miss path must be tested like the hit path.
+
+---
+
+# 25. Thundering Herd Problem
+
+Suppose an extremely popular cache entry expires.
+
+```text
+product:iphone
+```
+
+At the same moment:
+
+```text
+Request 1 ─┐
+Request 2 ─┤
+Request 3 ─┤
+Request 4 ─┤
+Request 5 ─┤
+...        ├──→ Cache MISS
+Request N ─┘
+```
+
+Every request now queries the database.
+
+```text
+Thousands of Requests
+          ↓
+      Database
+```
+
+The database repeats the same work many times.
+
+This can cause:
+
+- Database overload
+- High latency
+- Timeouts
+- Retry storms
+- Cascading failures
+
+This is called the:
+
+> Thundering Herd Problem
+
+---
+
+# 26. Request Coalescing
+
+Request coalescing prevents duplicate work during simultaneous misses.
+
+Instead of:
+
+```text
+Request A → Database
+Request B → Database
+Request C → Database
+Request D → Database
+```
+
+we allow:
+
+```text
+Request A → Database
+
+Request B → Wait
+Request C → Wait
+Request D → Wait
+```
+
+Request A retrieves the value.
+
+```text
+Database
+   ↓
+Request A
+   ↓
+Populate Cache
+   ↓
+Waiting Requests Continue
+```
+
+Now only one expensive operation hits the backend.
+
+---
+
+# 27. Cache Warmup
+
+After Redis or another cache restarts, the cache may be empty.
+
+This is called a:
+
+> Cold Cache
+
+Cold cache:
+
+```text
+Production Traffic
+       ↓
+     Cache
+       ↓
+     MISS
+       ↓
+    Database
+```
+
+Large numbers of misses may overwhelm the database.
+
+Cache warmup means populating important entries before full traffic reaches the cache.
+
+Strategy:
+
+1. Identify hottest keys.
+2. Preload those keys.
+3. Warm gradually.
+4. Avoid overwhelming the database.
+5. Let lazy loading populate the long tail.
+6. Monitor hit-rate recovery.
+
+Do not blindly load the entire database.
+
+---
+
+# 28. Cache Failure and Graceful Degradation
+
+A cache should not automatically become a complete system failure.
+
+If Redis is unavailable:
+
+```text
+Application
+    ↓
+Redis ❌
+    ↓
+Bypass Cache
+    ↓
+Database
+```
+
+Performance becomes worse, but the application may continue functioning.
+
+This works only if the database has enough capacity to survive cache bypass.
+
+---
+
+# 29. Database Failure With Cache
+
+Suppose:
+
+```text
+Database ❌
+```
+
+but:
+
+```text
+Cache ✅
+```
+
+Some systems may temporarily return stale cached values.
+
+Example:
+
+```text
+Recommendation List
+```
+
+may be acceptable.
+
+But:
+
+```text
+Bank Account Balance
+```
+
+probably should not rely on an old cached value.
+
+Business requirements determine whether stale-on-error behavior is acceptable.
+
+---
+
+# 30. Cache Corruption
+
+If deserialization fails or a cache value is corrupted:
+
+1. Treat the value as unusable.
+2. Remove or ignore it.
+3. Query the source if safe.
+4. Rebuild the cache value.
+
+A corrupted cache value should not silently become authoritative.
+
+---
+
+# 31. Cache Key Design
+
+Cache keys should be deterministic.
+
+Bad:
+
+```text
+result123
+```
+
+Better:
+
+```text
+user:123:profile
+```
+
+or:
+
+```text
+product:567:details
+```
+
+Keys should contain every input that changes the result.
+
+Example search cache:
+
+```text
+search:java:page:1:sort:recent
+```
+
+and:
+
+```text
+search:java:page:2:sort:recent
+```
+
+must be different keys.
+
+---
+
+# 32. Cache Key Versioning
+
+Version information can be part of the key.
+
+Example:
+
+```text
+user:123:v1
+```
+
+After an update:
+
+```text
+user:123:v2
+```
+
+Future reads use `v2`.
+
+Old `v1` data can expire naturally.
+
+Advantage:
+
+- Reduced deletion coordination
+
+Disadvantage:
+
+- Old versions consume memory until removed
+
+---
+
+# 33. Cache Update Pattern
+
+A common cache-aside update pattern is:
+
+```text
+Update Database
+      ↓
+Delete Old Cache Entry
+      ↓
+Next Read
+      ↓
+Cache Miss
+      ↓
+Load New DB Value
+      ↓
+Populate Cache
+```
+
+Why delete instead of updating?
+
+Because one database entity may have many cached representations.
+
+Invalidating allows later reads to rebuild the appropriate cached form.
+
+---
+
+# 34. Write Strategies
+
+Read caching answers:
+
+```text
+How does data get into cache on reads?
+```
+
+Write caching answers:
+
+```text
+What happens when data changes?
+```
+
+Common strategies:
+
+1. Cache-aside + invalidation
+2. Write-through
+3. Write-behind / write-back
+4. Hybrid approaches
+
+---
+
+# 35. Write-Through Caching
+
+Write-through updates the durable database and cache before the write operation is treated as successfully complete according to the system's chosen coordination design.
+
+Conceptually:
+
+```text
+Client
+  ↓
+Application
+  ├──→ Database
+  └──→ Cache
+       ↓
+Complete
+```
+
+## Advantages
+
+- Fresh cache
+- Lower probability of stale reads
+- Simple later read behavior
+
+## Disadvantages
+
+- Higher write latency
+- More synchronous dependencies
+- Cache problems can complicate writes
+- Partial failures must be handled
+
+---
+
+# 36. Write-Through Example
+
+Consider correctness-sensitive account state.
+
+User performs an update:
+
+```text
+Update Balance
+```
+
+The architecture may require the durable source and relevant cache state to be coordinated before success is returned.
+
+Priority:
+
+```text
+Correctness
+   >
+Write Latency
+```
+
+Write-through-style behavior is most useful when freshness matters significantly.
+
+---
+
+# 37. Write-Behind / Write-Back
+
+Write-behind prioritizes write speed.
+
+Flow:
+
+```text
+Client
+ ↓
+Cache
+ ↓
+Return Success
+ ↓
+Background Processing
+ ↓
+Database
+```
+
+The cache changes immediately.
+
+The database is updated asynchronously later.
+
+---
+
+# 38. Write-Behind Benefits
+
+Advantages:
+
+- Fast writes
+- High throughput
+- Database writes can be batched
+- Useful for high-frequency updates
+
+Possible use cases:
+
+- Page views
+- Likes
+- Votes
+- Game statistics
+- Engagement counts
+- Some ranking updates
+
+---
+
+# 39. Write-Behind Risks
+
+Suppose:
+
+```text
+Cache Updated
+      ↓
+Response Sent
+      ↓
+Redis Crashes
+      ↓
+Database Was Not Updated
+```
+
+The change may be lost.
+
+Therefore write-behind requires careful architecture.
+
+Possible problems:
+
+- Data loss
+- Out-of-order updates
+- Retry failures
+- Growing backlog
+- Cache-database inconsistency
+
+---
+
+# 40. Dirty Queue / Write Log
+
+Write-behind should track updates that still require persistence.
+
+Example:
+
+```text
+Update
+  ↓
+Cache
+  ↓
+Dirty Queue
+  ↓
+Background Worker
+  ↓
+Database
+```
+
+The dirty record may include:
+
+```text
+Entity ID
+Value
+Timestamp
+Version
+Sequence Number
+```
+
+This allows failed writes to be retried safely.
+
+---
+
+# 41. Write-Behind Batching
+
+Suppose users generate:
+
+```text
+10,000 votes
+```
+
+Instead of:
+
+```text
+10,000 DB writes
+```
+
+we might accumulate changes and flush them in batches.
+
+Conceptually:
+
+```text
+Redis
+  ↓
+Accumulate Changes
+  ↓
+Batch
+  ↓
+Database
+```
+
+Benefits:
+
+- Lower database overhead
+- Higher throughput
+
+Trade-off:
+
+- More unpersisted state exists between flushes
+
+---
+
+# 42. Write Ordering
+
+Suppose:
+
+```text
+Update A = value 10
+Update B = value 20
+```
+
+B is newer.
+
+But due to retries:
+
+```text
+B reaches database first
+A reaches database later
+```
+
+Without versioning:
+
+```text
+Database = 10
+```
+
+which is incorrect.
+
+Use:
+
+- Sequence numbers
+- Versions
+- Timestamps where appropriate
+- Idempotency
+- Ordering controls
+
+to prevent old retries from overwriting newer state.
+
+---
+
+# 43. Hybrid Write Strategy
+
+A production application does not need one write policy for everything.
+
+Example:
+
+```text
+Billing
+   ↓
+Stronger synchronous persistence
+```
+
+while:
+
+```text
+View Counter
+   ↓
+Asynchronous write-behind
+```
+
+Different data has different business impact.
+
+Choose write strategy based on:
+
+- Data loss impact
+- Freshness
+- Latency
+- Throughput
+- Recoverability
+
+---
+
+# 44. Write-Through vs Write-Behind
+
+| Write-Through | Write-Behind |
+|---|---|
+| Favors freshness | Favors speed |
+| Higher write latency | Lower immediate latency |
+| DB/cache updated before completion | DB updated asynchronously |
+| Lower stale-read risk | Temporary inconsistency |
+| Better for critical data | Better for high-volume tolerant data |
+| More synchronous dependencies | Requires async infrastructure |
+
+Simple rule:
+
+```text
+Correctness/Freshness dominates
+        ↓
+Write-Through
+```
+
+```text
+Latency/Throughput dominates
+        ↓
+Write-Behind
+```
+
+provided eventual consistency is acceptable.
+
+---
+
+# 45. Cache Invalidation
+
+Cache invalidation determines:
+
+> When should a cached value stop being trusted?
+
+Common strategies:
+
+1. TTL
+2. Event-based invalidation
+3. Tag-based invalidation
+4. Lazy cascading
+5. Versioned keys
+
+---
+
+# 46. TTL
+
+TTL means:
+
+> Time To Live
+
+Example:
+
+```text
+product:123
+TTL = 300 seconds
+```
+
+After 300 seconds, the cache entry expires.
+
+Next request:
+
+```text
+Cache MISS
+   ↓
+Database
+   ↓
+Fresh Value
+   ↓
+Cache Again
+```
+
+---
+
+# 47. TTL Advantages and Disadvantages
+
+## Advantages
+
+- Simple
+- Easy to implement
+- Predictable expiration
+- No update events required
+
+## Disadvantages
+
+- Allows stale data
+- Expiration creates cache misses
+- Very short TTL reduces caching benefits
+- Synchronized expiry can create thundering herds
+
+---
+
+# 48. Short TTL vs Long TTL
+
+Short TTL:
+
+```text
+More Fresh
+   ↓
+More Cache Misses
+   ↓
+Higher Backend Load
+```
+
+Long TTL:
+
+```text
+Better Hit Rate
+   ↓
+Lower Backend Load
+   ↓
+More Staleness Risk
+```
+
+TTL should depend on:
+
+- Update frequency
+- Staleness tolerance
+- Miss cost
+- Request volume
+- Business impact
+
+---
+
+# 49. Event-Based Invalidation
+
+When underlying data changes, an event invalidates the cache.
+
+```text
+Database Update
+      ↓
+Invalidation Event
+      ↓
+Cache Entry Removed
+```
+
+Next request:
+
+```text
+Cache Miss
+   ↓
+Database
+   ↓
+Fresh Value
+```
+
+## Advantages
+
+- Better freshness than waiting for TTL
+- Update-driven
+
+## Disadvantages
+
+- Event path must be reliable
+- Failed events can leave stale data
+
+---
+
+# 50. Invalidation Failure
+
+Dangerous scenario:
+
+```text
+Database Update ✅
+        ↓
+Cache Invalidation ❌
+```
+
+Now:
+
+```text
+Database = New Value
+Cache    = Old Value
+```
+
+Users may continue receiving stale information.
+
+Therefore important invalidation paths may need:
+
+- Retries
+- Idempotency
+- Monitoring
+- Backup TTL
+- Event durability
+
+---
+
+# 51. Tag-Based Invalidation
+
+Related keys can be associated with logical tags.
+
+Example:
+
+```text
+Tag: author:100
+```
+
+Related cache entries:
+
+```text
+author:100:profile
+author:100:articles
+homepage:author:100
+recommendations:author:100
+```
+
+When the author changes:
+
+```text
+Invalidate Tag
+```
+
+The related cached representations can be removed or marked stale.
+
+Useful when one entity affects many cached representations.
+
+---
+
+# 52. Cascading Invalidation
+
+One update can affect many cached values.
+
+Example:
+
+```text
+Profile Update
+```
+
+may affect:
+
+```text
+Profile Cache
+Search Results
+Recommendations
+Feeds
+Connections
+```
+
+Immediately rebuilding everything can create an:
+
+> Invalidation Avalanche
+
+Instead, systems may use lazy cascading.
+
+---
+
+# 53. Lazy Cascading
+
+Strategy:
+
+1. Identify affected data.
+2. Mark it stale or invalid.
+3. Do not rebuild everything immediately.
+4. Rebuild entries only when requested.
+5. Prioritize hot data.
+
+This prevents huge immediate recomputation.
+
+---
+
+# 54. Versioned Invalidation
+
+Instead of deleting the old key:
+
+```text
+profile:100:v1
+```
+
+increment the version:
+
+```text
+profile:100:v2
+```
+
+Future reads use:
+
+```text
+v2
+```
+
+Old values become inaccessible through the new version.
+
+They can later expire naturally.
+
+---
+
+# 55. Choosing an Invalidation Strategy
+
+Use TTL when:
+
+- Some staleness is acceptable
+- Simplicity is important
+
+Use event-based invalidation when:
+
+- Freshness matters
+- Reliable events exist
+
+Use tags when:
+
+- One business event affects groups of cache entries
+
+Use lazy cascading when:
+
+- One update affects too many dependent values
+
+Use versioned keys when:
+
+- Switching readers to a new generation is easier than deleting old entries
+
+Many production systems combine multiple approaches.
+
+For example:
+
+```text
+Event-Based Invalidation
+        +
+Backup TTL
+```
+
+---
+
+# 56. Redis Overview
+
+Redis is an in-memory data structure store.
+
+Redis is not simply:
+
+```text
+key → string
+```
+
+Major Redis structures include:
+
+- Strings
+- Lists
+- Sets
+- Sorted Sets
+- Hashes
+
+Redis also provides:
+
+- Atomic operations
+- Expiration
+- Persistence
+- Replication
+- Clustering
+- Failover
+- Pub/Sub
+
+---
+
+# 57. Redis Strings
+
+A Redis string is the basic key-value structure.
+
+```text
+key → value
+```
+
+Examples:
+
+```text
+user:123 → serialized profile
+```
+
+```text
+session:abc → session data
+```
+
+```text
+page_views → 5000
+```
+
+Strings are useful for:
+
+- Text
+- Numbers
+- JSON
+- Serialized objects
+- Session data
+- Binary data
+- Counters
+
+---
+
+# 58. Redis Counters
+
+Redis can modify numeric values atomically.
+
+Conceptually:
+
+```text
+INCR page_views
+```
+
+Useful for:
+
+- Likes
+- Votes
+- Views
+- Activity counts
+- Rate counters
+
+Atomic operations help prevent lost updates.
+
+---
+
+# 59. Redis Lists
+
+Redis Lists represent ordered collections.
+
+Example:
+
+```text
+[A, B, C, D]
+```
+
+Useful for:
+
+- Recent items
+- Timeline IDs
+- Activity feeds
+- Queue-like behavior
+
+Example:
+
+```text
+timeline:user123
+```
+
+could store recent post IDs.
+
+---
+
+# 60. Redis Lists as Queues
+
+Conceptually:
+
+```text
+Producer
+   ↓
+Redis List
+   ↓
+Worker
+```
+
+Producer adds jobs.
+
+Worker removes and processes jobs.
+
+Lists can provide lightweight queue-like behavior.
+
+However, important durable workflows may require stronger messaging guarantees than a simple Redis list design.
+
+---
+
+# 61. Redis Sets
+
+Sets store unique values.
+
+Example:
+
+```text
+user:123:interests
+
+{
+  cricket,
+  programming,
+  movies
+}
+```
+
+Duplicates are automatically prevented.
+
+Useful for:
+
+- Membership testing
+- Unique visitors
+- Interests
+- Deduplication
+- Relationships
+
+---
+
+# 62. Redis Set Operations
+
+Sets support operations such as:
+
+- Union
+- Intersection
+- Difference
+
+Example:
+
+```text
+User A
+{Java, Cricket, Movies}
+```
+
+```text
+User B
+{Java, Redis, Cricket}
+```
+
+Intersection:
+
+```text
+{Java, Cricket}
+```
+
+This can support:
+
+- Mutual interests
+- Shared memberships
+- Relationship queries
+
+---
+
+# 63. Redis Sorted Sets
+
+Sorted Sets associate each unique member with a score.
+
+Example:
+
+```text
+Alex → 1100
+Raj  → 900
+John → 750
+```
+
+Redis keeps the structure ordered by score.
+
+Useful for:
+
+- Leaderboards
+- Trending topics
+- Rankings
+- Priority systems
+- Top-N queries
+
+---
+
+# 64. Leaderboard Example
+
+Suppose scores are:
+
+```text
+Raj   = 1200
+Alex  = 1500
+John  = 900
+```
+
+Sorted Set order:
+
+```text
+Alex  1500
+Raj   1200
+John   900
+```
+
+Queries can efficiently retrieve:
+
+```text
+Top 10 Players
+Player Rank
+Players Within Score Range
+```
+
+Sorted Sets are a natural choice when ranking is a core operation.
+
+---
+
+# 65. Redis Hashes
+
+Redis Hashes store field-value pairs under one key.
+
+Example:
+
+```text
+user:123
+```
+
+Fields:
+
+```text
+name    → Raj
+age     → 22
+city    → Hyderabad
+country → India
+```
+
+Individual fields can be accessed or updated.
+
+Useful for:
+
+- User profiles
+- Shopping carts
+- Product details
+- Property information
+- Multi-field business objects
+
+---
+
+# 66. Redis Shopping Cart Example
+
+Example:
+
+```text
+cart:user123
+```
+
+Fields:
+
+```text
+iphone   → 1
+charger  → 2
+case     → 1
+```
+
+If the charger quantity changes:
+
+```text
+charger → 3
+```
+
+we can change that field instead of replacing a complete serialized cart object.
+
+---
+
+# 67. Redis Data Structure Decision Guide
+
+| Requirement | Structure |
+|---|---|
+| Simple cached value | String |
+| Serialized object | String |
+| Counter | String |
+| Ordered feed | List |
+| Recent items | List |
+| Queue-like access | List |
+| Unique values | Set |
+| Membership | Set |
+| Shared relationships | Set |
+| Leaderboard | Sorted Set |
+| Ranking | Sorted Set |
+| Multi-field object | Hash |
+| Shopping cart | Hash |
+
+Rule:
+
+> Choose Redis structures based on required operations, not habit.
+
+---
+
+# 68. Redis Atomicity
+
+Atomic means an operation happens as one indivisible change.
+
+Without atomic increment:
+
+```text
+Counter = 10
+
+Client A reads 10
+Client B reads 10
+
+Client A writes 11
+Client B writes 11
+```
+
+Expected:
+
+```text
+12
+```
+
+Actual:
+
+```text
+11
+```
+
+One increment was lost.
+
+Redis atomic increment avoids this race.
+
+Atomic operations are useful for:
+
+- Counters
+- Set membership
+- Hash updates
+- Concurrent modifications
+
+---
+
+# 69. Redis Memory Efficiency
+
+Redis performance depends not only on speed but also on memory usage.
+
+Poorly designed key structures can waste memory.
+
+Things to consider:
+
+- Number of keys
+- Value size
+- Data structure choice
+- Expiration
+- Per-key overhead
+- Hot-key distribution
+
+Grouping related fields into a Hash can sometimes reduce the need for many individual keys.
+
+---
+
+# 70. Redis Persistence
+
+Redis primarily stores data in memory.
+
+Without persistence:
+
+```text
+Redis Restart
+     ↓
+RAM Content Lost
+     ↓
+Data Lost
+```
+
+Redis provides two major persistence approaches:
+
+1. RDB
+2. AOF
+
+They may also be combined.
+
+---
+
+# 71. RDB
+
+RDB creates snapshots of the Redis dataset.
+
+Example:
+
+```text
+10:00 → Snapshot
+10:05 → Snapshot
+10:10 → Snapshot
+```
+
+Redis crashes at:
+
+```text
+10:14
+```
+
+If the latest durable snapshot is from 10:10, changes after it may be lost.
+
+## Advantages
+
+- Compact snapshots
+- Efficient backups
+- Lower continuous overhead than logging every operation
+- Good recovery baseline
+
+## Disadvantages
+
+- Recent updates after last snapshot may be lost
+
+Good when:
+
+- Cache is rebuildable
+- Some recent loss is acceptable
+- Snapshot backups are useful
+
+---
+
+# 72. AOF
+
+AOF means:
+
+> Append Only File
+
+AOF records write operations.
+
+Conceptually:
+
+```text
+SET user:1 ...
+INCR views
+HSET cart:1 ...
+SET product:5 ...
+```
+
+After restart, recorded operations can be replayed to reconstruct state.
+
+## Advantages
+
+- Can protect more recent writes
+- Useful when recent updates matter
+
+## Disadvantages
+
+- More disk activity
+- More persistence overhead
+- Operation history can be larger than a compact snapshot
+
+Actual durability depends on the configured synchronization policy.
+
+---
+
+# 73. RDB vs AOF
+
+| RDB | AOF |
+|---|---|
+| Dataset snapshots | Write-operation log |
+| Lower continuous overhead | More continuous disk activity |
+| Compact backup | More detailed operation history |
+| Can lose post-snapshot writes | Can recover more recent writes |
+| Great for rebuildable cache | Better where recent writes matter |
+
+The correct choice depends on:
+
+- Acceptable data loss
+- Recovery time
+- Write volume
+- Disk overhead
+- Business requirements
+
+---
+
+# 74. RDB + AOF
+
+Redis can use both strategies.
+
+Conceptually:
+
+```text
+RDB
+ ↓
+Dataset Baseline
+
++
+
+AOF
+ ↓
+Recent Write History
+```
+
+This provides a combination of snapshot and operation-log persistence characteristics.
+
+The trade-off is additional operational complexity and persistence overhead.
+
+---
+
+# 75. Redis Cluster
+
+A single Redis instance has finite:
+
+- RAM
+- CPU
+- Network throughput
+- Availability
+
+Redis Cluster distributes keys across multiple nodes.
+
+```text
+              Redis Cluster
+
+       ┌────────┬────────┬────────┐
+       │ Node A │ Node B │ Node C │
+       └────────┴────────┴────────┘
+```
+
+Each node owns a portion of the key space.
+
+---
+
+# 76. Why Redis Cluster?
+
+Redis Cluster can provide:
+
+- Distributed memory
+- Distributed throughput
+- Replication
+- Automatic failover
+- Better availability
+
+But clustering adds:
+
+- Operational complexity
+- Key-placement complexity
+- Cluster-aware client requirements
+- Multi-key constraints
+
+---
+
+# 77. Redis Cluster Routing
+
+A client may connect to one cluster node.
+
+If that node does not own the requested key:
+
+```text
+Client
+  ↓
+Node A
+  ↓
+Key belongs to Node C
+  ↓
+Redirect
+  ↓
+Node C
+```
+
+Cluster-aware clients normally handle this routing behavior.
+
+---
+
+# 78. Redis Failover
+
+Redis nodes may have replicas.
+
+Example:
+
+```text
+Master A
+   ↓
+Replica A
+```
+
+If Master A fails:
+
+```text
+Master A ❌
+
+Replica A
+    ↓
+Promoted
+    ↓
+New Master
+```
+
+Clients must tolerate topology changes.
+
+---
+
+# 79. Redis Multi-Key Limitation
+
+Suppose:
+
+```text
+user:A:friends
+```
+
+is stored on Node A.
+
+But:
+
+```text
+user:B:friends
+```
+
+is stored on Node C.
+
+Performing a set intersection between them may become problematic because the related keys are not located together.
+
+This matters for:
+
+- Transactions
+- Scripts
+- Set operations
+- Multi-key commands
+
+Cluster architecture therefore affects key design.
+
+---
+
+# 80. Redis Hash Tags
+
+Hash tags can be used to intentionally co-locate related keys.
+
+Example:
+
+```text
+{user123}:profile
+{user123}:friends
+{user123}:settings
+```
+
+The common:
+
+```text
+{user123}
+```
+
+portion helps related keys map to the same placement.
+
+Useful when multi-key operations require co-location.
+
+---
+
+# 81. Single Redis Instance vs Redis Cluster
+
+## Single Instance
+
+Advantages:
+
+- Simpler
+- Easier operations
+- Easier debugging
+- Simpler multi-key behavior
+- Lower topology complexity
+
+Use while it satisfies:
+
+- Memory requirements
+- Throughput requirements
+- Availability requirements
+
+---
+
+## Cluster
+
+Advantages:
+
+- More memory
+- More throughput
+- Horizontal distribution
+- Automatic failover capabilities
+
+Disadvantages:
+
+- More operational complexity
+- Cross-node constraints
+- Cluster-aware clients
+- More complicated key design
+
+Rule:
+
+> Do not use Redis Cluster simply because it exists.
+
+Start simple and introduce clustering when real requirements justify it.
+
+---
+
+# 82. Redis Pub/Sub
+
+Redis supports Publish/Subscribe messaging.
+
+Components:
+
+```text
+Publisher
+   ↓
+Channel
+   ↓
+Subscribers
+```
+
+Example:
+
+```text
+Publisher
+    ↓
+comments:article123
+    ↓
+Subscriber A
+Subscriber B
+Subscriber C
+```
+
+When the publisher sends a message, active subscribers receive it.
+
+---
+
+# 83. Pub/Sub Use Cases
+
+Redis Pub/Sub may be useful for:
+
+- Live comments
+- Chat
+- Notifications
+- Activity updates
+- Real-time UI changes
+- Game events
+
+It provides low-latency delivery to active subscribers.
+
+---
+
+# 84. Pattern Subscriptions
+
+Subscribers may subscribe to channel patterns.
+
+Conceptually:
+
+```text
+notifications:user:*
+```
+
+This can cover a family of related channels.
+
+Possible examples:
+
+- Friend requests
+- Game invitations
+- Achievements
+- Activity notifications
+
+---
+
+# 85. Cache + Pub/Sub
+
+Redis can cache current state while Pub/Sub notifies active clients about changes.
+
+Example:
+
+```text
+User Opens Discussion
+        ↓
+Load Existing Comments
+        ↓
+      Cache
+```
+
+Then:
+
+```text
+New Comment
+     ↓
+Publish Event
+     ↓
+Active Subscribers
+     ↓
+UI Updates
+```
+
+Cache solves:
+
+```text
+Fast initial read
+```
+
+Pub/Sub solves:
+
+```text
+Real-time updates
+```
+
+---
+
+# 86. Pub/Sub Limitation
+
+Redis Pub/Sub should not automatically be treated as durable messaging.
+
+If:
+
+```text
+Subscriber Offline
+```
+
+and a message is published, historical delivery should not be assumed.
+
+Therefore:
+
+```text
+Pub/Sub
+```
+
+is good for:
+
+```text
+Active real-time delivery
+```
+
+but when the requirement is:
+
+```text
+Messages must survive disconnection
+```
+
+use a system/design with explicit durability.
+
+---
+
+# 87. Caching Monitoring
+
+A caching system should monitor:
+
+- Hit ratio
+- Miss ratio
+- Cache latency
+- Miss latency
+- Miss penalty
+- Memory utilization
+- Evictions
+- Hot keys
+- Cold-start behavior
+- Origin request rate
+
+---
+
+# 88. Latency Monitoring
+
+Do not monitor only averages.
+
+Monitor percentiles such as:
+
+```text
+P50
+P95
+P99
+```
+
+For:
+
+- Cache-hit latency
+- Cache-miss latency
+- Database fallback latency
+- Cache-write latency
+
+Averages can hide slow tail requests.
+
+---
+
+# 89. Invalidation Monitoring
+
+Monitor:
+
+- Invalidation success rate
+- Invalidation failures
+- Propagation delay
+- Regional invalidation lag
+- Retry backlog
+- Stale-read reports
+- Number of keys invalidated
+- Backend spikes after invalidation
+
+---
+
+# 90. Write-Behind Monitoring
+
+Important metrics:
+
+- Dirty queue depth
+- Oldest unpersisted update
+- Persistence lag
+- Background worker success rate
+- Retry rate
+- Conflict rate
+- Ordering errors
+- Reconciliation events
+
+A growing queue can indicate that the database cannot keep up.
+
+---
+
+# 91. Redis Persistence Monitoring
+
+Monitor:
+
+- RDB snapshot success
+- RDB snapshot duration
+- AOF health
+- AOF growth
+- Persistence failures
+- Recovery behavior
+
+---
+
+# 92. Redis Cluster Monitoring
+
+Monitor:
+
+- Node health
+- Replica state
+- Failovers
+- Memory usage per node
+- Throughput per node
+- Hot keys
+- Uneven key distribution
+- Replication health
+
+---
+
+# 93. Common Cache Failures
+
+Possible failures include:
+
+## Hierarchy Failures
+
+- CDN miss spikes
+- Regional cold starts
+- Origin overload
+- Invalidation propagation delays
+
+## Cache-Aside Failures
+
+- Thundering herd
+- Poor key design
+- Serialization problems
+- Database overload
+
+## Write Failures
+
+- Partial write-through failure
+- Write-behind backlog
+- Out-of-order persistence
+- Data loss
+
+## Redis Failures
+
+- Memory exhaustion
+- Hot keys
+- Persistence problems
+- Master failures
+- Failover delays
+- Cross-node constraints
+- Subscriber disconnections
+
+---
+
+# 94. Caching Anti-Patterns
+
+Avoid the following.
+
+## Adding Redis Before Measuring
+
+Do not assume Redis solves every slow system.
+
+First identify the slow operation.
+
+---
+
+## Caching Every Database Query
+
+Caching itself has costs.
+
+Only cache data with meaningful reuse.
+
+---
+
+## One TTL for Everything
+
+Different values have different freshness requirements.
+
+A news homepage and bank balance should not have the same caching policy.
+
+---
+
+## No Invalidation Strategy
+
+Never cache changing data without deciding how stale values become fresh.
+
+---
+
+## Assuming the Cache Never Fails
+
+Design:
+
+```text
+Cache Down
+Database Down
+Cold Cache
+Partial Failure
+```
+
+before production.
+
+---
+
+## Every Miss Hits Database Independently
+
+This creates thundering herds.
+
+Use:
+
+```text
+Request Coalescing
+```
+
+when needed.
+
+---
+
+## Restarting Without Warmup
+
+Restarting an entire cache fleet may expose the database to massive load.
+
+Use gradual warmup.
+
+---
+
+## Scattering Cache Logic Everywhere
+
+Centralize:
+
+- Key construction
+- Serialization
+- TTL
+- Errors
+- Metrics
+- Miss handling
+
+Business code should not duplicate infrastructure logic everywhere.
+
+---
+
+## Write-Behind Without Durable Tracking
+
+If pending writes exist only in volatile cache state, a failure may lose business updates.
+
+---
+
+## Ignoring Ordering
+
+Old retries must not overwrite newer values.
+
+---
+
+## Strings for Everything
+
+Do not serialize every Redis problem into strings.
+
+Use:
+
+```text
+Lists
+Sets
+Sorted Sets
+Hashes
+```
+
+where appropriate.
+
+---
+
+## Treating Pub/Sub as Durable Messaging
+
+Pub/Sub is mainly for low-latency delivery to active subscribers.
+
+---
+
+## Introducing Cluster Too Early
+
+Cluster increases complexity.
+
+Use it only when actual scale or availability requirements justify it.
+
+---
+
+# 95. Practical Scenario: Static Website
+
+Data:
+
+```text
+Images
+CSS
+JavaScript
+Fonts
+```
+
+Use:
+
+```text
+Browser Cache
++
+CDN
+```
+
+Prefer:
+
+```text
+Versioned URLs
+```
+
+Example:
+
+```text
+logo-v5.png
+```
+
+---
+
+# 96. Practical Scenario: User Profile
+
+Request:
+
+```text
+GET /users/123
+```
+
+Use cache-aside.
+
+```text
+Request
+ ↓
+Redis
+ ↓
+HIT → Return
+ ↓
+MISS
+ ↓
+Database
+ ↓
+Cache
+ ↓
+Return
+```
+
+On profile update:
+
+```text
+Update Database
+      ↓
+Invalidate Profile Cache
+```
+
+Next read loads the latest profile.
+
+---
+
+# 97. Practical Scenario: News Homepage
+
+Suppose:
+
+```text
+5 minutes of stale data is acceptable
+```
+
+A simple solution could be:
+
+```text
+TTL ≈ 5 minutes
+```
+
+Whether that TTL is correct depends on the publication's freshness requirements.
+
+---
+
+# 98. Practical Scenario: Flash-Sale Pricing
+
+Stale pricing can damage customer trust.
+
+Use stricter freshness.
+
+Possible approaches:
+
+- Short TTL
+- Reliable event-based invalidation
+- Source-of-truth verification for critical checkout decisions
+
+The checkout path may require stronger correctness than the product-browsing page.
+
+---
+
+# 99. Practical Scenario: Account Balance
+
+Account balance is correctness-sensitive.
+
+Do not blindly cache it with a long TTL.
+
+Prefer:
+
+- Authoritative source reads when required
+- Strong persistence
+- Carefully controlled cache behavior
+- Stronger consistency guarantees
+
+Correctness is more important than saving a few milliseconds.
+
+---
+
+# 100. Practical Scenario: Like Counter
+
+Millions of likes can create significant write traffic.
+
+Possible architecture:
+
+```text
+User Likes Post
+      ↓
+Redis Atomic Counter
+      ↓
+Fast Response
+      ↓
+Background Persistence
+      ↓
+Database
+```
+
+This is appropriate only if the business accepts the consistency model and persistence risks.
+
+---
+
+# 101. Practical Scenario: Leaderboard
+
+Requirements:
+
+```text
+Update Player Score
+Get Top 10
+Get Player Ranking
+```
+
+Use:
+
+```text
+Redis Sorted Set
+```
+
+because score ordering is built into the data structure.
+
+---
+
+# 102. Practical Scenario: Mutual Interests
+
+User A:
+
+```text
+{Java, Cricket, Movies}
+```
+
+User B:
+
+```text
+{Redis, Java, Cricket}
+```
+
+Use Redis Sets.
+
+Intersection:
+
+```text
+{Java, Cricket}
+```
+
+---
+
+# 103. Practical Scenario: Shopping Cart
+
+Example:
+
+```text
+cart:user123
+```
+
+Fields:
+
+```text
+iphone  → 1
+charger → 2
+case    → 1
+```
+
+Use a Redis Hash when field-level quantity updates are useful.
+
+---
+
+# 104. Practical Scenario: Live Notifications
+
+For active real-time users:
+
+```text
+Publisher
+    ↓
+Redis Pub/Sub
+    ↓
+Connected Clients
+```
+
+If notifications must still appear after users reconnect, store durable notification state separately.
+
+---
+
+# 105. Architect's Caching Decision Framework
+
+Before adding caching, ask:
+
+```text
+What operation is slow?
+```
+
+Then:
+
+```text
+How frequently is the result reused?
+```
+
+Then:
+
+```text
+How expensive is a miss?
+```
+
+Then:
+
+```text
+How stale can the value be?
+```
+
+Then:
+
+```text
+Can the backend survive a cold cache?
+```
+
+Then:
+
+```text
+Which cache layer should store it?
+```
+
+Then:
+
+```text
+How will the cache entry be invalidated?
+```
+
+Then:
+
+```text
+What happens when Redis fails?
+```
+
+Then:
+
+```text
+What happens during simultaneous misses?
+```
+
+Then:
+
+```text
+Which Redis data structure matches the operations?
+```
+
+Then:
+
+```text
+What durability is required?
+```
+
+Finally:
+
+```text
+Do we really need clustering?
+```
+
+---
+
+# 106. Cache Architecture Checklist
+
+Before production, answer:
+
+- What is the source of truth?
+- What is cached?
+- Why is it cached?
+- What is the expected hit ratio?
+- What is the miss penalty?
+- Can the backend handle a cold cache?
+- How stale can the data become?
+- Which layer contains the value?
+- How is the key constructed?
+- What is the TTL?
+- How is invalidation performed?
+- What if invalidation fails?
+- What prevents thundering herd?
+- What happens when Redis fails?
+- What happens when the database fails?
+- Is stale fallback allowed?
+- Which writes are synchronous?
+- Which writes can be asynchronous?
+- How are pending writes tracked?
+- How are retries ordered?
+- Which Redis structure is used?
+- How is Redis persisted?
+- What amount of data loss is acceptable?
+- Do we need Redis Cluster?
+- Do related keys need co-location?
+- Does messaging need durability?
+- Which metrics confirm the architecture is healthy?
+
+---
+
+# 107. Interview Question: What is Cache-Aside?
+
+Cache-aside means the application manages cache loading.
+
+Flow:
+
+```text
+Application
+   ↓
+Check Cache
+   ↓
+HIT → Return
+   ↓
+MISS
+   ↓
+Database
+   ↓
+Populate Cache
+   ↓
+Return
+```
+
+The database remains the source of truth.
+
+---
+
+# 108. Interview Question: What is Lazy Loading?
+
+Lazy loading means data is added to cache only when it is requested.
+
+Benefit:
+
+```text
+Only useful data occupies cache
+```
+
+Downside:
+
+```text
+First request is slower
+```
+
+---
+
+# 109. Interview Question: What is Thundering Herd?
+
+Many requests simultaneously miss the same cache key and all hit the backend.
+
+Example:
+
+```text
+Popular Key Expires
+        ↓
+10,000 Requests
+        ↓
+10,000 Misses
+        ↓
+Database Spike
+```
+
+Solutions include:
+
+- Request coalescing
+- Controlled locking
+- Cache warmup
+- TTL jitter
+- Background refresh
+
+---
+
+# 110. Interview Question: Redis is Down but DB is Healthy
+
+For a typical cache-aside design:
+
+```text
+Redis ❌
+  ↓
+Bypass Cache
+  ↓
+Database ✅
+```
+
+The application may continue with degraded performance.
+
+The database must have sufficient capacity to support this fallback.
+
+---
+
+# 111. Interview Question: DB Updated but Invalidation Failed
+
+State:
+
+```text
+Database = New Value
+Cache    = Old Value
+```
+
+Users can receive stale data until:
+
+- Retry succeeds
+- TTL expires
+- Cache is manually repaired
+- Another invalidation occurs
+
+This is why reliable invalidation is important.
+
+---
+
+# 112. Interview Question: Write-Through vs Write-Behind
+
+Write-through:
+
+```text
+Write
+ ↓
+Database + Cache
+ ↓
+Complete
+```
+
+Goal:
+
+```text
+Freshness
+Consistency
+```
+
+Write-behind:
+
+```text
+Write
+ ↓
+Cache
+ ↓
+Respond
+ ↓
+Background Persistence
+ ↓
+Database
+```
+
+Goal:
+
+```text
+Low write latency
+Higher throughput
+```
+
+---
+
+# 113. Interview Question: RDB vs AOF
+
+RDB:
+
+```text
+Periodic snapshots
+```
+
+AOF:
+
+```text
+Records write operations
+```
+
+RDB generally provides compact snapshots with lower continuous overhead.
+
+AOF can preserve more recent writes depending on synchronization configuration.
+
+---
+
+# 114. Interview Question: List vs Sorted Set
+
+List:
+
+```text
+Ordered sequence
+```
+
+Good for:
+
+```text
+Recent Items
+Feeds
+Queue-like operations
+```
+
+Sorted Set:
+
+```text
+Unique members ordered by score
+```
+
+Good for:
+
+```text
+Leaderboards
+Rankings
+Trending Content
+```
+
+---
+
+# 115. Interview Question: Single Redis vs Cluster
+
+Single instance:
+
+```text
+Simple
+Easy multi-key usage
+Lower operational complexity
+```
+
+Cluster:
+
+```text
+Distributed memory
+Distributed throughput
+Failover
+More complexity
+```
+
+Start with the simplest topology that meets requirements.
+
+---
+
+# 116. Interview Question: Can Redis Replace a Database?
+
+Redis can persist data, but that does not automatically mean it should replace a traditional database.
+
+The decision requires considering:
+
+- Durability
+- Query patterns
+- Transactions
+- Recovery
+- Data access patterns
+- Persistence guarantees
+- Source-of-truth ownership
+
+Redis may be the primary store for some workloads, but should not automatically replace a database simply because persistence exists.
+
+---
+
+# 117. Interview Question: Does Pub/Sub Store Offline Messages?
+
+Do not assume so.
+
+Redis Pub/Sub is primarily:
+
+```text
+Real-time active delivery
+```
+
+If disconnected subscribers need historical events, use durable state or durable messaging designed for that requirement.
+
+---
+
+# 118. Quick Revision: Cache Hierarchy
+
+```text
+User
+ ↓
+Browser Cache
+ ↓
+CDN
+ ↓
+Application Cache
+ ↓
+Database Cache
+ ↓
+Database
+```
+
+Closer to user:
+
+```text
+Lower latency
+```
+
+Deeper layers:
+
+```text
+Closer to source of truth
+```
+
+---
+
+# 119. Quick Revision: Cache-Aside
+
+```text
+Request
+   ↓
+Cache
+   ↓
+HIT?
+ ↙   ↘
+YES   NO
+ ↓     ↓
+Return Database
+       ↓
+     Cache
+       ↓
+     Return
+```
+
+---
+
+# 120. Quick Revision: Thundering Herd
+
+```text
+Popular Entry Expires
+        ↓
+Many Requests
+        ↓
+All MISS
+        ↓
+Database Overload
+```
+
+Solution:
+
+```text
+Request Coalescing
+```
+
+One request rebuilds the value.
+
+Others wait.
+
+---
+
+# 121. Quick Revision: Cache Warmup
+
+```text
+Redis Restart
+    ↓
+Empty Cache
+    ↓
+Preload Hot Keys
+    ↓
+Gradual Traffic
+    ↓
+Lazy Load Remaining Data
+```
+
+---
+
+# 122. Quick Revision: Write Strategies
+
+Write-through:
+
+```text
+Write
+ ↓
+Database + Cache
+ ↓
+Respond
+```
+
+Priority:
+
+```text
+Freshness
+```
+
+Write-behind:
+
+```text
+Write
+ ↓
+Cache
+ ↓
+Respond
+ ↓
+Async Persistence
+ ↓
+Database
+```
+
+Priority:
+
+```text
+Speed
+```
+
+---
+
+# 123. Quick Revision: Invalidation
+
+Main strategies:
+
+```text
+TTL
+Event-Based
+Tag-Based
+Lazy Cascading
+Versioned Keys
+```
+
+TTL:
+
+```text
+Time controls freshness
+```
+
+Event based:
+
+```text
+Update controls freshness
+```
+
+Tag based:
+
+```text
+Invalidate related groups
+```
+
+Lazy cascading:
+
+```text
+Refresh dependencies only when needed
+```
+
+Versioned:
+
+```text
+Move readers to a new key generation
+```
+
+---
+
+# 124. Quick Revision: Redis Structures
+
+```text
+String
+   ↓
+Simple Values
+JSON
+Counters
+Sessions
+```
+
+```text
+List
+  ↓
+Feeds
+Recent Items
+Queue-like Operations
+```
+
+```text
+Set
+ ↓
+Unique Values
+Membership
+Relationships
+```
+
+```text
+Sorted Set
+    ↓
+Ranking
+Leaderboard
+Trending Content
+```
+
+```text
+Hash
+ ↓
+Multi-field Objects
+Shopping Carts
+Profiles
+```
+
+---
+
+# 125. Quick Revision: Redis Persistence
+
+```text
+RDB
+ ↓
+Snapshots
+```
+
+```text
+AOF
+ ↓
+Write Operation Log
+```
+
+```text
+RDB + AOF
+    ↓
+Combined Persistence Strategy
+```
+
+Choose based on acceptable:
+
+```text
+Data Loss
+Recovery Time
+Disk Overhead
+Write Overhead
+```
+
+---
+
+# 126. Quick Revision: Redis Cluster
+
+```text
+                 Redis Cluster
+
+         ┌───────────┬───────────┐
+         ↓           ↓           ↓
+      Node A      Node B      Node C
+         ↓           ↓           ↓
+      Replica     Replica     Replica
+```
+
+Benefits:
+
+```text
+Scale
+Distribution
+Failover
+```
+
+Costs:
+
+```text
+Operational Complexity
+Key Placement
+Multi-Key Constraints
+```
+
+---
+
+# 127. Quick Revision: Redis Pub/Sub
+
+```text
+Publisher
+   ↓
+Channel
+   ↓
+Subscribers
+```
+
+Best suited for:
+
+- Chat
+- Notifications
+- Live comments
+- Real-time updates
+
+Remember:
+
+```text
+Pub/Sub
+   ≠
+Durable Message History
+```
+
+---
+
+# 128. Top 10 Points to Remember
+
+## 1. Caching is not only about speed.
+
+It affects:
+
+- Latency
+- Infrastructure cost
+- Resilience
+- Database load
+- Scalability
+
+---
+
+## 2. Do not cache everything.
+
+Cache values with:
+
+- High reuse
+- High computation cost
+- Expensive queries
+- Acceptable staleness
+
+---
+
+## 3. Use cache layers appropriately.
+
+```text
+Browser
+ ↓
+CDN
+ ↓
+Application
+ ↓
+Database Cache
+ ↓
+Database
+```
+
+---
+
+## 4. Cache misses are normal.
+
+A great system designs:
+
+```text
+HIT path
++
+MISS path
+```
+
+---
+
+## 5. Prevent thundering herd.
+
+```text
+Thousands of Misses
+        ↓
+Request Coalescing
+        ↓
+One Backend Request
+```
+
+---
+
+## 6. Cache-aside keeps the database as source of truth.
+
+```text
+Cache Hit → Return
+
+Cache Miss → DB → Cache → Return
+```
+
+---
+
+## 7. Write-through favors freshness.
+
+```text
+Correctness / Freshness
+        >
+Write Speed
+```
+
+---
+
+## 8. Write-behind favors performance.
+
+```text
+Write Speed
+      >
+Immediate Persistence
+```
+
+but requires:
+
+- Durable tracking
+- Retries
+- Ordering
+- Monitoring
+- Recovery
+
+---
+
+## 9. Choose Redis structures based on operations.
+
+```text
+String     → Values / counters
+List       → Ordered items
+Set        → Unique membership
+Sorted Set → Ranking
+Hash       → Fields
+```
+
+---
+
+## 10. Start Redis architecture simple.
+
+```text
+Single Instance
+      ↓
+Measure
+      ↓
+Need More Scale / Availability?
+      ↓
+Redis Cluster
+```
+
+Do not add distributed complexity before it is required.
+
+---
+
+# 129. Final Architect Mental Model
+
+Do NOT think:
+
+```text
+Database is slow
+      ↓
+Add Redis
+      ↓
+Problem solved
+```
+
+Think:
+
+```text
+What operation is slow?
+        ↓
+How frequently is the result reused?
+        ↓
+How expensive is a miss?
+        ↓
+How stale can the value be?
+        ↓
+Which cache layer is appropriate?
+        ↓
+What should the cache key contain?
+        ↓
+How does a cache miss work?
+        ↓
+What happens during 10,000 simultaneous misses?
+        ↓
+How is the cache warmed?
+        ↓
+How is the value invalidated?
+        ↓
+What happens if invalidation fails?
+        ↓
+What happens if Redis fails?
+        ↓
+What happens if the database fails?
+        ↓
+Should writes be synchronous?
+        ↓
+Can writes happen asynchronously?
+        ↓
+Which Redis structure fits?
+        ↓
+How much data loss is acceptable?
+        ↓
+RDB or AOF?
+        ↓
+Single Instance or Cluster?
+        ↓
+Do related keys need co-location?
+        ↓
+Does messaging need durability?
+        ↓
+Monitor Everything
+```
+
+---
+
+# 130. Final Summary
+
+Caching stores frequently accessed or expensive data closer to where it is needed.
+
+The basic goal is:
+
+```text
+Avoid Repeating Expensive Work
+```
+
+A complete caching architecture can include:
+
+```text
+Browser Cache
+     ↓
+CDN
+     ↓
+Application Cache
+     ↓
+Database Cache
+     ↓
+Source of Truth
+```
+
+Cache-aside:
+
+```text
+Cache First
+   ↓
+MISS
+   ↓
+Database
+   ↓
+Populate Cache
+```
+
+Thundering herd:
+
+```text
+Many Identical Misses
+        ↓
+Backend Overload
+```
+
+Prevent it using approaches such as:
+
+```text
+Request Coalescing
+```
+
+Write-through:
+
+```text
+Freshness First
+```
+
+Write-behind:
+
+```text
+Write Performance First
+```
+
+Invalidation options:
+
+```text
+TTL
+Event-Based
+Tag-Based
+Lazy Cascading
+Versioned Keys
+```
+
+Redis structures:
+
+```text
+Strings
+Lists
+Sets
+Sorted Sets
+Hashes
+```
+
+Redis persistence:
+
+```text
+RDB
+AOF
+RDB + AOF
+```
+
+Redis scaling:
+
+```text
+Single Instance
+      ↓
+Measured Need
+      ↓
+Redis Cluster
+```
+
+Redis real-time communication:
+
+```text
+Pub/Sub
+```
+
+The most important principle is:
+
+> Never design only the cache-hit path.
+
+A strong caching architecture designs for:
+
+- Cache hits
+- Cache misses
+- Simultaneous misses
+- Cold starts
+- Cache warmup
+- Expiration
+- Stale data
+- Invalidation
+- Failed invalidation
+- Cache outages
+- Database outages
+- Write failures
+- Delayed persistence
+- Retry ordering
+- Redis restarts
+- Persistence
+- Replication
+- Failover
+- Cluster key placement
+- Recovery
+- Monitoring
+
+Caching is not simply:
+
+```text
+Application
+    ↓
+Redis
+    ↓
+Database
+```
+
+It is the architectural process of deciding:
+
+```text
+WHAT should be cached?
+
+WHERE should it be cached?
+
+HOW LONG can it remain cached?
+
+HOW STALE can it become?
+
+HOW does it become fresh again?
+
+WHAT happens on a miss?
+
+WHAT happens during simultaneous misses?
+
+WHAT happens if Redis fails?
+
+WHAT happens if the database fails?
+
+HOW durable must the cached state be?
+
+WHEN is clustering actually necessary?
+```
+
+The final rule to remember is:
+
+> Cache the right data at the right layer, explicitly define freshness and failure behavior, and use the simplest caching architecture that satisfies the business requirements.
