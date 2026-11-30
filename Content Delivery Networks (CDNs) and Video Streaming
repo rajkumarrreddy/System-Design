@@ -1,0 +1,4134 @@
+# Content Delivery Networks (CDNs) and Video Streaming
+
+## 1. What is a CDN?
+
+CDN stands for:
+
+> Content Delivery Network
+
+A CDN is a globally distributed system of servers that delivers content from infrastructure closer or better connected to users.
+
+Instead of:
+
+```text
+User in India
+      ↓
+Internet
+      ↓
+Origin Server in USA
+```
+
+we can have:
+
+```text
+User in India
+      ↓
+Nearby CDN Edge
+      ↓
+Content Returned
+```
+
+The CDN reduces the need for every request to travel to the original application infrastructure.
+
+---
+
+# 2. Why Do We Need a CDN?
+
+Suppose an application has one server:
+
+```text
+                    Origin Server
+                        USA
+                         ↑
+              ┌──────────┼──────────┐
+              │          │          │
+            India       Japan      Europe
+```
+
+Problems:
+
+- High latency
+- Long network distance
+- Heavy origin traffic
+- High bandwidth consumption
+- Poor global scalability
+- Origin can become a bottleneck
+- One infrastructure problem affects many users
+
+A CDN distributes content closer to users.
+
+```text
+Users
+  ↓
+Nearby CDN Locations
+  ↓
+Regional CDN
+  ↓
+Origin
+```
+
+Benefits:
+
+- Lower latency
+- Lower origin traffic
+- Lower bandwidth cost
+- Better scalability
+- Better availability
+- Better user experience
+- Protection against traffic spikes
+
+---
+
+# 3. Modern CDN Mental Model
+
+A CDN is NOT simply:
+
+```text
+Remote Static File Cache
+```
+
+Modern CDNs can provide:
+
+```text
+CDN
+ ├── Intelligent Routing
+ ├── Edge Caching
+ ├── Tiered Points of Presence
+ ├── Origin Shielding
+ ├── Edge Computing
+ ├── Geographic Distribution
+ ├── Traffic Steering
+ ├── Multi-CDN Failover
+ ├── Dynamic Content Acceleration
+ └── Video Streaming
+```
+
+Therefore:
+
+> A CDN is a distributed routing, caching, computing, and content-delivery system.
+
+---
+
+# 4. Important CDN Terms
+
+## Edge Location
+
+A CDN site positioned close to users or user networks.
+
+---
+
+## PoP
+
+PoP means:
+
+> Point of Presence
+
+A CDN facility containing edge or regional delivery servers.
+
+---
+
+## Origin
+
+The original authoritative source of the content.
+
+Examples:
+
+```text
+Application Server
+Object Storage
+Backend API
+Media Storage
+```
+
+---
+
+## Origin Shield
+
+A CDN layer placed between edge locations and the origin.
+
+Its purpose is to consolidate cache misses before they reach the origin.
+
+---
+
+## Cache Hit
+
+Requested content already exists at the CDN.
+
+```text
+User
+ ↓
+Edge
+ ↓
+HIT
+ ↓
+Return Content
+```
+
+---
+
+## Cache Miss
+
+Content does not exist at the CDN location.
+
+```text
+User
+ ↓
+Edge
+ ↓
+MISS
+ ↓
+Regional / Shield / Origin
+```
+
+---
+
+# 5. Intelligent CDN Routing
+
+A simple explanation of a CDN says:
+
+```text
+Send user to nearest server.
+```
+
+Modern CDN routing is more sophisticated.
+
+The geographically closest server is NOT always the fastest.
+
+The CDN may consider:
+
+- Network latency
+- Server load
+- Server health
+- Content availability
+- Network congestion
+- Peering quality
+- Regional conditions
+- Failover availability
+
+Therefore:
+
+```text
+Closest Server
+      ≠
+Always Best Server
+```
+
+Instead:
+
+```text
+Best Current Delivery Path
+```
+
+is preferred.
+
+---
+
+# 6. CDN Routing Example
+
+Suppose a user has two CDN locations nearby.
+
+```text
+User
+ ├── Edge A → 20 km away
+ └── Edge B → 50 km away
+```
+
+But:
+
+```text
+Edge A
+Latency = 80 ms
+Load = 95%
+
+Edge B
+Latency = 30 ms
+Load = 40%
+```
+
+Even though Edge A is geographically closer, Edge B may provide a better user experience.
+
+This is why routing decisions should use current network conditions rather than geography alone.
+
+---
+
+# 7. CDN Routing Signals
+
+Important routing signals include:
+
+## Latency
+
+```text
+How quickly can this edge communicate with the user?
+```
+
+---
+
+## Server Load
+
+```text
+Is this CDN location overloaded?
+```
+
+---
+
+## Content Availability
+
+```text
+Does this edge already have the requested object?
+```
+
+An edge containing the requested object may outperform another edge that must fetch it from a deeper tier.
+
+---
+
+## Peering
+
+Peering describes connectivity between networks.
+
+Good connectivity between:
+
+```text
+ISP ↔ CDN
+```
+
+can significantly improve delivery performance.
+
+---
+
+## Health
+
+The CDN should know whether:
+
+```text
+Server
+Region
+Network Path
+Provider
+```
+
+is healthy.
+
+---
+
+# 8. Anycast
+
+Anycast is a networking technique where many CDN locations announce the same IP address.
+
+Conceptually:
+
+```text
+               Same IP Address
+
+          ┌────────┼────────┐
+          ↓        ↓        ↓
+       Mumbai   Singapore  London
+```
+
+A user sends traffic to that IP.
+
+Internet routing directs the traffic toward an appropriate location.
+
+---
+
+# 9. Why Anycast is Useful
+
+Anycast provides:
+
+- One service IP
+- Many geographical locations
+- Automatic routing through internet routing
+- Better resilience
+- Lower network distance
+- Ability to redirect traffic when locations fail
+
+Conceptually:
+
+```text
+User
+ ↓
+Shared CDN IP
+ ↓
+Internet Routing
+ ↓
+Suitable CDN Location
+```
+
+If one location becomes unavailable:
+
+```text
+Edge A ❌
+```
+
+traffic may shift toward another suitable location.
+
+---
+
+# 10. CDN Point-of-Presence Architecture
+
+Modern CDN architecture may use several tiers.
+
+```text
+User
+ ↓
+Tier 1 Edge
+ ↓
+Tier 2 Regional Cache
+ ↓
+Tier 3 Origin Shield
+ ↓
+Origin Server
+```
+
+Each tier solves a different storage and scalability problem.
+
+---
+
+# 11. Tier 1 Edge
+
+Tier 1 edge servers are closest to users.
+
+Characteristics:
+
+- Small relative storage
+- Very close to access networks
+- Keep hottest content
+- Very low latency
+- Handle repeated popular requests
+
+Example:
+
+```text
+Popular Video Segment
+Popular Image
+Popular JavaScript Bundle
+```
+
+These are strong candidates for edge storage.
+
+---
+
+# 12. Tier 2 Regional Cache
+
+Regional CDN servers generally have more storage and processing capacity.
+
+```text
+Multiple Edge Locations
+        ↓
+Regional CDN
+```
+
+They can store:
+
+- Less popular content
+- Larger regional libraries
+- Content not worth keeping at every small edge
+
+Benefits:
+
+- More storage
+- Supports multiple edges
+- Reduces origin requests
+- Provides a second cache layer
+
+---
+
+# 13. Tier 3 Origin Shield
+
+Origin shielding sits close to the origin.
+
+Architecture:
+
+```text
+Many Edge Locations
+        ↓
+Regional CDN
+        ↓
+Origin Shield
+        ↓
+Origin
+```
+
+The shield acts as the final CDN cache before reaching the application's infrastructure.
+
+---
+
+# 14. Why Origin Shielding Matters
+
+Without a shield:
+
+```text
+Edge 1 ──────┐
+Edge 2 ──────┤
+Edge 3 ──────┤
+Edge 4 ──────┼──→ Origin
+Edge 5 ──────┤
+...          │
+Edge 100 ────┘
+```
+
+If 100 edges miss the same object, many requests may reach the origin.
+
+With shielding:
+
+```text
+Edge 1 ───┐
+Edge 2 ───┤
+Edge 3 ───┤
+Edge 4 ───┤
+          ↓
+     Origin Shield
+          ↓
+        Origin
+```
+
+The shield may fetch the object once and allow many edge locations to reuse it.
+
+---
+
+# 15. Request Deduplication
+
+Suppose many edge servers simultaneously request:
+
+```text
+/movie/123/segment-500.ts
+```
+
+Instead of the shield forwarding every request:
+
+```text
+100 Requests
+     ↓
+Origin
+```
+
+it can consolidate equivalent work:
+
+```text
+100 Requests
+     ↓
+Origin Shield
+     ↓
+1 Origin Fetch
+     ↓
+Distribute Result
+```
+
+This is conceptually similar to request coalescing in application caching.
+
+---
+
+# 16. Origin Shielding During Traffic Spikes
+
+Suppose a global flash sale starts.
+
+```text
+Millions of Users
+       ↓
+Hundreds of Edge Locations
+       ↓
+Cache Misses
+```
+
+Without shielding:
+
+```text
+Global Misses
+     ↓
+Origin Overload
+```
+
+With shielding:
+
+```text
+Global Misses
+     ↓
+Origin Shield
+     ↓
+Consolidated Origin Traffic
+```
+
+The goal is not only faster delivery.
+
+It is also:
+
+> Prevent distributed cache misses from becoming distributed attacks on the origin.
+
+---
+
+# 17. ISP-Embedded CDN Delivery
+
+Some large streaming platforms place content-delivery infrastructure extremely close to users.
+
+Conceptually:
+
+```text
+User
+ ↓
+ISP Network
+ ↓
+CDN Server Inside / Near ISP
+```
+
+Advantages:
+
+- Fewer network hops
+- Less long-distance internet traffic
+- Lower latency
+- Better streaming consistency
+
+This model is especially useful for extremely large media workloads.
+
+---
+
+# 18. Edge Computing
+
+Modern CDNs can run application logic at edge locations.
+
+Instead of:
+
+```text
+User
+ ↓
+CDN
+ ↓
+Origin Application
+ ↓
+Run Logic
+```
+
+some simple logic can execute as:
+
+```text
+User
+ ↓
+CDN Edge
+ ↓
+Run Logic
+ ↓
+Response
+```
+
+---
+
+# 19. Edge Computing Use Cases
+
+Possible examples:
+
+- Authentication checks
+- A/B-test assignment
+- Image resizing
+- Request transformation
+- URL rewriting
+- Simple APIs
+- Geo-based decisions
+- Basic personalization
+
+Cloudflare Workers is an example of an edge-computing platform.
+
+---
+
+# 20. When Should Logic Run at the Edge?
+
+Ask:
+
+```text
+Is the logic small and fast?
+```
+
+```text
+Does being closer to the user significantly reduce latency?
+```
+
+```text
+Does it require limited shared state?
+```
+
+```text
+Can it operate within edge runtime constraints?
+```
+
+```text
+Does it reduce origin traffic?
+```
+
+If yes, edge computing may be useful.
+
+---
+
+# 21. What Should NOT Automatically Run at the Edge?
+
+Be careful with:
+
+- Complex transactions
+- Highly consistency-sensitive business logic
+- Operations requiring central database state
+- Long-running computations
+- Complex workflows
+- Logic difficult to deploy globally safely
+
+Do not move code to the edge simply because edge computing exists.
+
+---
+
+# 22. Multi-CDN Architecture
+
+A company may use multiple CDN providers.
+
+Conceptually:
+
+```text
+                   Traffic Manager
+                   /      |      \
+                  /       |       \
+               CDN A    CDN B    CDN C
+```
+
+Traffic can be routed based on:
+
+- Region
+- Performance
+- Cost
+- Content type
+- Provider health
+- Availability
+
+---
+
+# 23. Why Use Multiple CDNs?
+
+Benefits can include:
+
+## Availability
+
+If:
+
+```text
+CDN A ❌
+```
+
+traffic can move to:
+
+```text
+CDN B ✅
+```
+
+---
+
+## Performance
+
+One CDN may perform better in one region while another performs better somewhere else.
+
+---
+
+## Cost
+
+Different CDN providers may have different pricing characteristics.
+
+---
+
+## Content-Type Optimization
+
+Different providers may be better suited to:
+
+- Large media files
+- Small static objects
+- Particular geographical regions
+
+---
+
+# 24. Multi-CDN Failover
+
+Conceptually:
+
+```text
+Users
+ ↓
+Traffic Steering
+ ↓
+CDN A
+```
+
+Health monitoring detects:
+
+```text
+CDN A Degraded
+```
+
+Then:
+
+```text
+Users
+ ↓
+Traffic Steering
+ ↓
+CDN B
+```
+
+Important requirements include:
+
+- Health monitoring
+- Fast detection
+- Traffic steering
+- Consistent content availability
+- Compatible invalidation
+- Consistent cache rules
+
+---
+
+# 25. CDN Adoption Strategy
+
+Do not begin with the most complicated CDN architecture.
+
+A practical progression is:
+
+```text
+Step 1
+Basic Static CDN Caching
+        ↓
+Step 2
+Measure Hits and Misses
+        ↓
+Step 3
+Origin Shielding
+        ↓
+Step 4
+Edge Computing
+        ↓
+Step 5
+Predictive Placement
+        ↓
+Step 6
+Multi-CDN
+```
+
+Add complexity only when simpler architecture reaches a real limit.
+
+---
+
+# 26. Pull CDN
+
+A pull CDN retrieves content only after a user requests it.
+
+Initially:
+
+```text
+Edge Cache = Empty
+```
+
+User requests:
+
+```text
+/image/product123.jpg
+```
+
+Flow:
+
+```text
+User
+ ↓
+Edge
+ ↓
+MISS
+ ↓
+Origin / Deeper CDN
+ ↓
+Get Content
+ ↓
+Store at Edge
+ ↓
+Return
+```
+
+Next user:
+
+```text
+User
+ ↓
+Edge
+ ↓
+HIT
+ ↓
+Return
+```
+
+This is demand-driven caching.
+
+---
+
+# 27. Pull CDN Advantages
+
+Advantages:
+
+- Only requested objects consume edge storage
+- Demand automatically controls placement
+- Good for huge libraries
+- Good for unpredictable demand
+- Long-tail content is handled efficiently
+- Lower risk of storing unused content everywhere
+
+---
+
+# 28. Pull CDN Disadvantage
+
+The main problem is:
+
+> First-request penalty
+
+Suppose no user in Hyderabad has requested an object yet.
+
+The first request may require:
+
+```text
+Hyderabad User
+      ↓
+Edge MISS
+      ↓
+Regional CDN
+      ↓
+Origin
+      ↓
+Return Large File
+```
+
+That first user experiences extra latency.
+
+Later users benefit from the cached copy.
+
+---
+
+# 29. Pull CDN Cold Start
+
+Imagine a large file:
+
+```text
+5 GB Video
+```
+
+A first regional request may need to fetch content from a distant source.
+
+Problems can include:
+
+- Slow first access
+- Origin traffic
+- Long geographic path
+- Regional cold start
+- Many independent regional misses
+
+Therefore the origin must still be designed for the miss path.
+
+---
+
+# 30. Push CDN
+
+A push CDN places selected content into CDN locations before users request it.
+
+Flow:
+
+```text
+Origin
+ ↓
+Predict Important Content
+ ↓
+Push to CDN Locations
+ ↓
+Users Request Content
+ ↓
+Immediate Edge Hit
+```
+
+The content exists before demand arrives.
+
+---
+
+# 31. Push CDN Advantages
+
+Benefits:
+
+- Better first-request performance
+- No cold start for positioned objects
+- Useful for scheduled releases
+- Good for predictable popularity
+- Distribution can happen during quieter periods
+
+---
+
+# 32. Push CDN Disadvantages
+
+Push requires knowing:
+
+```text
+What content?
+```
+
+```text
+Which region?
+```
+
+```text
+When?
+```
+
+Incorrect predictions waste:
+
+- Storage
+- Bandwidth
+- Processing
+- Operational effort
+
+Example:
+
+```text
+Push Video A to 100 Edge Locations
+
+Actual Views = 20
+```
+
+Most placement was unnecessary.
+
+---
+
+# 33. Pre-Positioning
+
+Pre-positioning means placing likely popular content close to users before demand occurs.
+
+Signals can include:
+
+- Historical traffic
+- Seasonal patterns
+- Social signals
+- Scheduled releases
+- Events
+- Regional viewer behavior
+- Known popularity
+
+Example:
+
+```text
+Popular Cricket Final
+        ↓
+High Demand Expected in India
+        ↓
+Pre-position Relevant Content
+```
+
+---
+
+# 34. Hybrid Push-Pull Strategy
+
+Real content libraries usually contain:
+
+```text
+Small Hot Set
++
+Huge Long Tail
+```
+
+Therefore a hybrid strategy often works best.
+
+```text
+Popular / Predictable Content
+            ↓
+           PUSH
+
+Long-Tail / Unpredictable Content
+            ↓
+           PULL
+```
+
+This balances:
+
+- First-access performance
+- Edge storage
+- Bandwidth
+- Prediction risk
+
+---
+
+# 35. Push vs Pull
+
+| Pull | Push |
+|---|---|
+| Demand-driven | Prediction-driven |
+| Content fetched after request | Content placed before request |
+| Storage efficient | Better first access |
+| First-user penalty | Storage used in advance |
+| Good for long tail | Good for predictable hot content |
+| Less prediction needed | Requires prediction |
+
+---
+
+# 36. When to Use Pull?
+
+Use pull when:
+
+- Demand is unpredictable
+- Catalog is huge
+- Most objects are rarely accessed
+- Edge storage is expensive
+- First-request delay is acceptable
+
+Examples:
+
+```text
+Large User-Generated Image Library
+Long-Tail Videos
+Rare Downloads
+```
+
+---
+
+# 37. When to Use Push?
+
+Use push when:
+
+- Demand is predictable
+- First-access performance matters
+- Content release time is known
+- Content is expected to become popular
+
+Examples:
+
+```text
+Major Game Release
+Popular Series Launch
+Live Sports Event Assets
+Scheduled Product Launch
+```
+
+---
+
+# 38. Push/Pull Invalidation
+
+## Pull
+
+TTL can allow objects to expire naturally.
+
+```text
+Object
+ ↓
+TTL Expires
+ ↓
+Next Request Fetches Fresh Version
+```
+
+Active purge can also be used when faster freshness is required.
+
+---
+
+## Push
+
+Copies may exist in many locations.
+
+After a change:
+
+```text
+Update Object
+      ↓
+Purge / Replace
+      ↓
+Distribute New Version
+```
+
+Push distribution therefore needs strong content lifecycle management.
+
+---
+
+# 39. Static Content
+
+Static content changes infrequently and is generally identical for many users.
+
+Examples:
+
+- Images
+- CSS
+- JavaScript
+- Fonts
+- Downloads
+- Versioned application assets
+- Video segments
+
+Static content is ideal for CDN caching.
+
+---
+
+# 40. Static Content Strategy
+
+A common strategy is:
+
+```text
+Static Content
+      ↓
+Long TTL
+      ↓
+Versioned URL
+```
+
+Example:
+
+```text
+app-v27.js
+```
+
+Instead of modifying the same URL when content changes, create:
+
+```text
+app-v28.js
+```
+
+This makes long-lived caching safer.
+
+---
+
+# 41. Dynamic Content
+
+Dynamic content changes based on:
+
+- User
+- Location
+- Session
+- Authentication
+- Inventory
+- Real-time information
+- Personalization
+- Request parameters
+
+Examples:
+
+```text
+User Dashboard
+Shopping Cart
+Inventory
+Recommendations
+Real-Time Feed
+```
+
+A single global cached response may be incorrect.
+
+---
+
+# 42. Dynamic Content Can Still Be Cached
+
+A common misunderstanding is:
+
+```text
+Dynamic Content
+      =
+Cannot Cache
+```
+
+That is incorrect.
+
+Instead:
+
+```text
+Dynamic Page
+    ↓
+Find Reusable Parts
+    ↓
+Cache Those Parts
+```
+
+Approaches include:
+
+- Fragment caching
+- Edge-side includes
+- Partial-result caching
+- Regional caching
+- User-group caching
+- API acceleration
+
+---
+
+# 43. Edge-Side Includes (ESI)
+
+ESI allows pages to be composed using fragments with different caching policies.
+
+Suppose:
+
+```text
+Product Page
+```
+
+contains:
+
+```text
+Product Description
+Product Images
+Inventory
+Add-to-Cart Control
+Recommendations
+```
+
+These sections do not necessarily need identical cache behavior.
+
+---
+
+# 44. ESI Example
+
+```text
+Product Page
+   │
+   ├── Product Description → Cache for hours
+   │
+   ├── Product Images → Cache aggressively
+   │
+   ├── Inventory → Dynamic / Short TTL
+   │
+   ├── Add to Cart → User-specific
+   │
+   └── Recommendations → User/segment dependent
+```
+
+The final page can be assembled from separate fragments.
+
+This allows high reuse without incorrectly caching the entire personalized page.
+
+---
+
+# 45. Benefits of Fragment Caching
+
+Fragment caching allows:
+
+- Stable sections to receive long TTLs
+- Dynamic sections to remain fresh
+- Smaller invalidation scope
+- Better cache hit ratio
+- Lower origin load
+
+Instead of:
+
+```text
+One Dynamic Field Changes
+        ↓
+Invalidate Whole Page
+```
+
+we can invalidate only:
+
+```text
+Changed Fragment
+```
+
+---
+
+# 46. API Acceleration
+
+API responses may also contain reusable calculations.
+
+Suppose:
+
+```text
+Checkout API
+```
+
+needs:
+
+```text
+User Cart
+Tax Calculation
+Shipping Rate
+Product Information
+Discount Rules
+```
+
+The complete result may be unique.
+
+But some computations may repeat.
+
+---
+
+# 47. Partial-Result Caching
+
+Example:
+
+```text
+tax:state:TG:product-category:X
+```
+
+or:
+
+```text
+shipping:from:A:to:B:weight:2kg
+```
+
+could potentially be reusable calculations depending on business rules.
+
+Then:
+
+```text
+Unique Request
+      ↓
+Reusable Cached Calculations
+      +
+Request-Specific Data
+      ↓
+Final Response
+```
+
+The entire API does not have to be globally cacheable for caching to provide value.
+
+---
+
+# 48. Geographic Personalization
+
+Some content is dynamic globally but relatively stable within one region.
+
+Examples:
+
+- Country catalog
+- Regional recommendations
+- Licensing differences
+- Local-language content
+- Regional pricing
+- Regional product availability
+
+Instead of:
+
+```text
+catalog
+```
+
+we can use:
+
+```text
+catalog:IN
+catalog:US
+catalog:UK
+```
+
+Users within the same region can share the result when business rules allow it.
+
+---
+
+# 49. Dynamic Cache Keys
+
+A cache key must include every attribute that materially changes the response.
+
+Possible dimensions:
+
+- User segment
+- Geographic location
+- Device
+- Industry
+- Job level
+- Authorization context
+- Content version
+- Request parameters
+
+Example:
+
+```text
+recommendations:
+industry=IT:
+level=junior:
+city=hyderabad
+```
+
+Users sharing those relevant characteristics may be able to share one cached result.
+
+---
+
+# 50. Cache Key Trade-Off
+
+## Too Few Dimensions
+
+Suppose key is only:
+
+```text
+recommendations:hyderabad
+```
+
+but recommendations also depend on industry.
+
+Then:
+
+```text
+Software Developer
+```
+
+could receive results intended for:
+
+```text
+Financial Analyst
+```
+
+That is incorrect.
+
+---
+
+## Too Many Dimensions
+
+Suppose the key includes:
+
+```text
+User ID
+Timestamp
+Session ID
+Device ID
+Request ID
+...
+```
+
+Every request may produce a unique key.
+
+Then:
+
+```text
+Cache Reuse ≈ 0
+```
+
+The cache becomes useless.
+
+---
+
+# 51. Balanced Personalization
+
+The goal is:
+
+```text
+Correctness
+   +
+Reuse
+```
+
+Users with genuinely equivalent requirements can share results.
+
+Users requiring different output must use different keys.
+
+This is one of the hardest parts of dynamic-content caching.
+
+---
+
+# 52. Dynamic Content Invalidation
+
+Suppose:
+
+```text
+Trending Topics
+```
+
+change every few minutes.
+
+Old cached results can quickly become misleading.
+
+Possible flow:
+
+```text
+Source Changes
+      ↓
+Invalidation Event
+      ↓
+CDN Purge
+      ↓
+New Version Cached
+```
+
+Important metric:
+
+```text
+Global Invalidation Propagation Time
+```
+
+---
+
+# 53. TTL + Event Invalidation
+
+An effective strategy may combine:
+
+```text
+Event-Based Purge
+       +
+TTL
+```
+
+Event:
+
+```text
+Provides fast freshness
+```
+
+TTL:
+
+```text
+Provides fallback cleanup
+```
+
+If one invalidation event fails, TTL limits how long stale content survives.
+
+---
+
+# 54. Dynamic Cache Economics
+
+Even a relatively low dynamic hit ratio can still help.
+
+Suppose:
+
+```text
+1,000,000 Dynamic Requests
+```
+
+and CDN hit ratio is only:
+
+```text
+20%
+```
+
+Then:
+
+```text
+200,000 Requests
+```
+
+do not reach the origin.
+
+Origin receives:
+
+```text
+800,000 Requests
+```
+
+instead of:
+
+```text
+1,000,000
+```
+
+Therefore a lower dynamic-content hit rate can still provide meaningful value.
+
+---
+
+# 55. Static vs Dynamic Content
+
+| Static | Dynamic |
+|---|---|
+| Rarely changes | Changes frequently |
+| Same for many users | User/session/region dependent |
+| High cache reuse | Lower reuse |
+| Long TTL possible | Shorter or explicit invalidation |
+| Simple cache keys | Complex cache keys |
+| Easy CDN workload | Requires careful architecture |
+
+---
+
+# 56. Video Streaming
+
+Video streaming is one of the most demanding CDN workloads.
+
+Challenges include:
+
+- Huge files
+- Millions of users
+- Global traffic
+- Different devices
+- Different screen sizes
+- Constantly changing network bandwidth
+- High bandwidth costs
+- Buffering sensitivity
+
+A streaming system cannot simply send:
+
+```text
+One Giant 4K File
+```
+
+to every user.
+
+---
+
+# 57. Adaptive Bitrate Streaming
+
+Adaptive bitrate is usually abbreviated:
+
+> ABR
+
+ABR changes the video quality during playback based on current conditions.
+
+Conceptually:
+
+```text
+Playback Starts
+      ↓
+Low / Safe Quality
+      ↓
+Measure Network
+      ↓
+Increase Quality
+      ↓
+Network Degrades
+      ↓
+Reduce Quality
+```
+
+The goal is to balance:
+
+```text
+Visual Quality
+      vs
+Buffering Risk
+```
+
+---
+
+# 58. Why Start at Lower Quality?
+
+Suppose video startup waits for enough 4K data.
+
+The user may experience:
+
+```text
+Long Loading Spinner
+```
+
+Instead, the player might begin at 480p or 720p.
+
+```text
+Start Quickly
+     ↓
+Measure Network
+     ↓
+Increase to 1080p
+     ↓
+Maybe Increase Further
+```
+
+This often provides better perceived experience.
+
+---
+
+# 59. Continuous ABR
+
+ABR does not necessarily select one quality at startup.
+
+It can continuously change.
+
+Example:
+
+```text
+720p
+ ↓
+1080p
+ ↓
+1080p
+ ↓
+4K
+ ↓
+Network Congestion
+ ↓
+720p
+ ↓
+1080p
+```
+
+The player reacts throughout playback.
+
+---
+
+# 60. HLS and DASH
+
+Two common adaptive video delivery approaches are:
+
+- HLS
+- DASH
+
+Instead of treating the video as one huge file, the video is divided into small segments.
+
+Conceptually:
+
+```text
+Video
+
+Segment 1
+Segment 2
+Segment 3
+Segment 4
+Segment 5
+...
+```
+
+Each segment may represent a few seconds of video.
+
+---
+
+# 61. Video Segment Example
+
+Suppose a 60-minute video uses 6-second segments.
+
+```text
+60 minutes
+=
+3600 seconds
+```
+
+Number of segments:
+
+```text
+3600 / 6 = 600 segments
+```
+
+Now suppose every segment exists in:
+
+```text
+360p
+480p
+720p
+1080p
+4K
+```
+
+Then approximately:
+
+```text
+600 × 5
+=
+3000 segment objects
+```
+
+may exist for that one title, before considering additional codec/bitrate variants.
+
+This demonstrates why video storage grows quickly.
+
+---
+
+# 62. Encoding Ladder
+
+An encoding ladder contains several resolution and bitrate combinations.
+
+Conceptual example:
+
+```text
+360p  → Low bitrate
+480p  → Medium-low bitrate
+720p  → Medium bitrate
+1080p → High bitrate
+4K    → Very high bitrate
+```
+
+The player chooses from the available variants.
+
+The actual ladder should depend on:
+
+- Device types
+- Network conditions
+- Content type
+- Codec
+- Regional bandwidth
+- Cost constraints
+
+---
+
+# 63. Player Quality-Selection Inputs
+
+The streaming player may consider:
+
+- Current connection speed
+- Recent throughput
+- Buffer health
+- Screen size
+- Device capabilities
+- Startup target
+- Recent buffering
+- Current resolution
+- Risk of quality oscillation
+
+Decision:
+
+```text
+Which Quality Should I Request Next?
+```
+
+---
+
+# 64. Video Manifest
+
+Adaptive streaming generally needs metadata describing available media variants and segments.
+
+Conceptually:
+
+```text
+Manifest
+   ↓
+Available Qualities
+   ├── 360p
+   ├── 480p
+   ├── 720p
+   ├── 1080p
+   └── 4K
+```
+
+The player uses this information to request appropriate segments.
+
+---
+
+# 65. Video Streaming Flow
+
+```text
+Video Uploaded
+      ↓
+Encoding
+      ↓
+Multiple Qualities
+      ↓
+Segmentation
+      ↓
+HLS / DASH Objects
+      ↓
+CDN
+      ↓
+Player
+```
+
+During playback:
+
+```text
+Player
+  ↓
+Measure Network
+  ↓
+Choose Next Segment Quality
+  ↓
+CDN
+  ↓
+Download Segment
+  ↓
+Update Measurements
+  ↓
+Repeat
+```
+
+---
+
+# 66. Video Storage Multiplication
+
+One source video becomes:
+
+```text
+One Original
+      ↓
+Many Resolutions
+      ↓
+Many Bitrates
+      ↓
+Many Segments
+      ↓
+Replicated Across CDN Locations
+```
+
+Therefore video platforms must carefully manage:
+
+- Encoding cost
+- Storage cost
+- Edge storage
+- Distribution cost
+- Bandwidth
+
+---
+
+# 67. Predictive Video Placement
+
+Platforms can predict which videos will become popular.
+
+Signals may include:
+
+- Existing popularity
+- Scheduled release
+- Regional demand
+- Viewer behavior
+- Live-event timing
+- Social trends
+- Creator popularity
+
+Then:
+
+```text
+Predicted Popular Content
+          ↓
+Pre-position at CDN
+```
+
+before peak demand occurs.
+
+---
+
+# 68. Hybrid Video Distribution
+
+Video platforms often have:
+
+```text
+Few Extremely Popular Videos
++
+Millions of Long-Tail Videos
+```
+
+Therefore:
+
+```text
+Popular Video
+      ↓
+Push / Pre-position
+```
+
+while:
+
+```text
+Long-Tail Video
+      ↓
+Pull on Demand
+```
+
+This avoids storing every video at every edge.
+
+---
+
+# 69. Quality-Switching Trade-Offs
+
+ABR continuously balances:
+
+```text
+Higher Quality
+      vs
+Buffering
+```
+
+```text
+Fast Startup
+      vs
+Initial Resolution
+```
+
+```text
+Stable Resolution
+      vs
+Fast Reaction
+```
+
+```text
+Large Buffer
+      vs
+Latency
+```
+
+```text
+More Bandwidth
+      vs
+Better Image
+```
+
+The highest possible resolution is not always the best experience.
+
+---
+
+# 70. Buffer Health
+
+Buffer health refers to how much playable video has already been downloaded ahead of the current playback position.
+
+Example:
+
+```text
+Current Playback = 50 sec
+Buffered Until   = 80 sec
+```
+
+Buffer:
+
+```text
+30 seconds
+```
+
+A healthy buffer gives the player time to survive temporary bandwidth drops.
+
+If:
+
+```text
+Buffer ≈ 0
+```
+
+the player is at risk of:
+
+```text
+Rebuffering
+```
+
+or:
+
+```text
+Playback Stall
+```
+
+---
+
+# 71. Predictive Quality Switching
+
+A more advanced streaming system can estimate what is likely to happen next.
+
+Inputs could include:
+
+- Recent throughput
+- Device characteristics
+- Wi-Fi/mobile conditions
+- Buffer history
+- Viewer behavior
+- Regional network trends
+
+Instead of reacting only after bandwidth falls, the player may reduce bitrate before the buffer becomes critically low.
+
+---
+
+# 72. Regional Video Optimization
+
+Network conditions vary significantly across regions.
+
+One region may have:
+
+```text
+Fast Fiber Connections
+```
+
+while another may be:
+
+```text
+Mobile-Heavy
+Bandwidth-Constrained
+```
+
+Using the exact same quality ladder everywhere may be inefficient.
+
+---
+
+# 73. Regional Quality Ladders
+
+High-bandwidth region:
+
+```text
+720p
+1080p
+1440p
+4K
+```
+
+Bandwidth-constrained/mobile-heavy region:
+
+```text
+240p
+360p
+480p
+720p
+1080p
+```
+
+This is only conceptual.
+
+The actual ladder should come from observed:
+
+- Network throughput
+- Devices
+- Screen sizes
+- Buffering
+- Viewer behavior
+
+---
+
+# 74. Just-in-Time Encoding
+
+Suppose a platform has:
+
+```text
+100 Million Videos
+```
+
+Encoding every video into every possible quality is extremely expensive.
+
+Instead, initially encode:
+
+```text
+Common Variants
+```
+
+If a video becomes popular:
+
+```text
+Demand Increases
+      ↓
+Create Additional Variants
+```
+
+This is:
+
+> Just-in-Time Encoding
+
+---
+
+# 75. Just-in-Time Encoding Benefits
+
+Advantages:
+
+- Lower initial compute
+- Lower storage
+- Avoid generating unused variants
+- Spend resources on popular content
+
+Trade-off:
+
+The first viewer requesting an unavailable variant may not receive that exact variant immediately.
+
+---
+
+# 76. Video CDN Cost Model
+
+Video cost includes:
+
+```text
+Encoding
++
+Origin Storage
++
+CDN Storage
++
+Replication
++
+Bandwidth
++
+Processing
+```
+
+Adding more quality variants increases:
+
+```text
+Encoding Cost
++
+Storage Cost
++
+Placement Cost
+```
+
+Higher bitrates also increase delivery bandwidth.
+
+Therefore:
+
+> More quality options are not free.
+
+---
+
+# 77. Video Quality of Experience
+
+QoE means:
+
+> Quality of Experience
+
+Infrastructure metrics alone cannot tell whether viewers are happy.
+
+Important QoE metrics include:
+
+- Startup delay
+- Buffering ratio
+- Rebuffer count
+- Quality switches
+- Average delivered quality
+- Video abandonment
+- Regional playback performance
+- Device-specific problems
+
+---
+
+# 78. Startup Delay
+
+Startup delay measures:
+
+```text
+User presses Play
+      ↓
+Video actually starts
+```
+
+If startup is too slow, users may leave before playback begins.
+
+Therefore:
+
+```text
+Fast Start
+```
+
+can be more valuable than immediately starting at maximum quality.
+
+---
+
+# 79. Buffering Ratio
+
+Buffering ratio measures how much time users spend waiting for playback rather than watching.
+
+Conceptually:
+
+```text
+Buffering Time
+---------------
+Playback Session Time
+```
+
+A high buffering ratio indicates poor streaming experience.
+
+---
+
+# 80. Quality Oscillation
+
+Suppose the player repeatedly switches:
+
+```text
+1080p
+ ↓
+480p
+ ↓
+1080p
+ ↓
+480p
+ ↓
+1080p
+```
+
+Even if playback continues, this instability can be distracting.
+
+The ABR algorithm should avoid unnecessary switches.
+
+---
+
+# 81. Viewer Abandonment
+
+One of the strongest business metrics is:
+
+```text
+Did the viewer leave?
+```
+
+Users may abandon playback due to:
+
+- Slow startup
+- Frequent buffering
+- Low video quality
+- Repeated quality changes
+- Playback errors
+
+Therefore:
+
+> Measure the viewer experience, not only CDN server health.
+
+---
+
+# 82. End-to-End Video Architecture
+
+Complete flow:
+
+```text
+Source Video Uploaded
+        ↓
+Encoding System
+        ↓
+Multiple Resolutions / Bitrates
+        ↓
+Segment Creation
+        ↓
+HLS / DASH Packaging
+        ↓
+Origin Storage
+        ↓
+CDN Distribution
+        ↓
+Edge Locations
+        ↓
+Player
+        ↓
+Adaptive Bitrate Selection
+```
+
+Feedback:
+
+```text
+Player Metrics
+      ↓
+QoE Analytics
+      ↓
+Optimization System
+      ↓
+Routing / Encoding / Placement Improvements
+```
+
+---
+
+# 83. Complete CDN Architecture
+
+```text
+                         USERS
+                           ↓
+                   Intelligent Routing
+                           ↓
+                      Anycast / DNS
+                           ↓
+                   ┌───────┴───────┐
+                   ↓               ↓
+              CDN Provider A   CDN Provider B
+                   ↓
+               Tier 1 Edge
+                   ↓
+             Tier 2 Regional
+                   ↓
+             Origin Shield
+                   ↓
+                 Origin
+                   ↓
+          Application / Storage
+```
+
+Optional edge functionality:
+
+```text
+Edge
+ ├── Static Caching
+ ├── Fragment Assembly
+ ├── Authentication
+ ├── Image Processing
+ ├── Routing Logic
+ └── Simple APIs
+```
+
+---
+
+# 84. CDN Failure Points
+
+Important failure scenarios include:
+
+## Routing Failure
+
+User is sent to:
+
+```text
+Overloaded / Bad Edge
+```
+
+---
+
+## Edge Cold Start
+
+```text
+Edge Empty
+ ↓
+Many Misses
+ ↓
+Deeper Layers
+```
+
+---
+
+## Origin Overload
+
+```text
+Many CDN Misses
+      ↓
+Origin
+      ↓
+Overload
+```
+
+Use origin shielding.
+
+---
+
+## Provider Failure
+
+```text
+CDN Provider A ❌
+```
+
+Multi-CDN failover may redirect to:
+
+```text
+CDN Provider B ✅
+```
+
+---
+
+## Invalidation Failure
+
+Old content remains distributed globally.
+
+---
+
+# 85. Video Streaming Failure Points
+
+Common problems:
+
+- Slow startup
+- Rebuffering
+- Quality oscillation
+- Missing segment variants
+- Origin overload
+- Poor placement
+- Storage explosion
+- Slow encoding
+- Manifest inconsistency
+- Segment inconsistency
+- Bad regional routing
+
+---
+
+# 86. CDN Anti-Patterns
+
+Avoid:
+
+## Routing Only by Geography
+
+```text
+Nearest
+≠
+Always Fastest
+```
+
+Use:
+
+- Latency
+- Load
+- Health
+- Content availability
+- Peering
+
+---
+
+## Sending Every Miss Directly to Origin
+
+Use tiered CDN architecture and origin shielding.
+
+---
+
+## Pushing Everything Everywhere
+
+This causes:
+
+- Huge storage consumption
+- Distribution cost
+- Wasted bandwidth
+
+Push only content whose demand justifies it.
+
+---
+
+## Pulling Predictably Viral Content Without Warmup
+
+A scheduled global release should often be pre-positioned.
+
+---
+
+## Full-Page Caching for Personalized Pages
+
+Instead:
+
+```text
+Stable Fragments → Cache
+Dynamic Fragments → Compute
+```
+
+---
+
+## Bad Cache Keys
+
+Too few dimensions:
+
+```text
+Wrong content may be served
+```
+
+Too many:
+
+```text
+Cache hit ratio collapses
+```
+
+---
+
+## Ignoring Invalidation Delay
+
+Global purge is not necessarily instantaneous.
+
+Measure:
+
+```text
+Update
+ ↓
+All Relevant CDN Locations Fresh
+```
+
+---
+
+## Encoding Every Possible Video Variant
+
+Use:
+
+- Demand prediction
+- Regional ladders
+- Pull
+- Just-in-time encoding
+
+where appropriate.
+
+---
+
+# 87. Practical Scenario: Static Marketing Website
+
+Content:
+
+```text
+Images
+CSS
+JavaScript
+Fonts
+```
+
+Use:
+
+```text
+Browser Cache
+      +
+CDN Edge Cache
+```
+
+with:
+
+```text
+Long TTL
++
+Versioned URLs
+```
+
+---
+
+# 88. Practical Scenario: Large Image Library
+
+Suppose users upload millions of images.
+
+Popularity is unpredictable.
+
+Use:
+
+```text
+Pull CDN
+```
+
+because:
+
+```text
+Only Requested Images
+        ↓
+Consume Edge Storage
+```
+
+---
+
+# 89. Practical Scenario: Scheduled Series Release
+
+A globally popular show releases at a known time.
+
+Use:
+
+```text
+Popular Episodes
+      ↓
+Push / Pre-position
+
+Long-Tail Catalog
+      ↓
+Pull
+```
+
+This is a hybrid approach.
+
+---
+
+# 90. Practical Scenario: Global Flash Sale
+
+Potential architecture:
+
+```text
+Users
+ ↓
+CDN
+ ↓
+Edge Cache
+ ↓
+Regional CDN
+ ↓
+Origin Shield
+ ↓
+Application
+```
+
+Use:
+
+- Static caching
+- Origin shielding
+- Rapid invalidation
+- Multi-CDN failover when required
+- Strong handling for inventory and pricing
+
+---
+
+# 91. Practical Scenario: Personalized Product Page
+
+Split page into:
+
+```text
+Product Description → Long Cache
+
+Product Images → Long Cache
+
+Inventory → Dynamic / Fresh
+
+Price → Short Cache / Event Invalidation
+
+Cart State → User-specific
+```
+
+Do not automatically cache the entire page under one global key.
+
+---
+
+# 92. Practical Scenario: Regional Media Catalog
+
+Suppose catalog differs by country.
+
+Use keys like:
+
+```text
+catalog:IN
+catalog:US
+catalog:UK
+```
+
+This provides:
+
+```text
+Regional Correctness
++
+Reuse Within Region
+```
+
+---
+
+# 93. Practical Scenario: Live Trending Homepage
+
+Trending information changes rapidly.
+
+Use:
+
+```text
+Short TTL
+```
+
+or:
+
+```text
+Event-Based Invalidation
+```
+
+or both.
+
+The correct strategy depends on acceptable freshness delay.
+
+---
+
+# 94. Practical Scenario: Global Video Service
+
+Architecture:
+
+```text
+Upload
+ ↓
+Encode Multiple Qualities
+ ↓
+Segment
+ ↓
+HLS / DASH
+ ↓
+CDN
+ ↓
+ABR Player
+```
+
+Enhance using:
+
+- Regional quality ladders
+- Predictive placement
+- Hybrid push/pull
+- Origin shielding
+- Just-in-time encoding
+- QoE monitoring
+
+---
+
+# 95. CDN Monitoring
+
+Monitor:
+
+- Edge hit ratio
+- Regional hit ratio
+- Shield hit ratio
+- Origin traffic
+- Request latency
+- Error rate
+- Edge health
+- Provider health
+- Cache miss latency
+- Purge propagation time
+- Regional performance
+- Peering/network issues
+
+---
+
+# 96. Multi-CDN Monitoring
+
+Monitor each provider independently.
+
+Example:
+
+```text
+CDN A
+
+P95 Latency
+Error Rate
+Hit Ratio
+Availability
+Cost
+```
+
+compare against:
+
+```text
+CDN B
+
+P95 Latency
+Error Rate
+Hit Ratio
+Availability
+Cost
+```
+
+Traffic can then be steered according to business policy.
+
+---
+
+# 97. Video Monitoring
+
+Monitor:
+
+```text
+Startup Delay
+Buffering Ratio
+Rebuffer Count
+Quality Switches
+Average Quality
+Playback Errors
+Abandonment
+Regional QoE
+Device QoE
+```
+
+Infrastructure:
+
+```text
+CDN Available = YES
+```
+
+does NOT necessarily mean:
+
+```text
+Viewer Experience = Good
+```
+
+---
+
+# 98. CDN Design Checklist
+
+Before designing a CDN, ask:
+
+1. Where are the users?
+2. What content is delivered?
+3. How large is the content?
+4. How frequently does it change?
+5. Is demand predictable?
+6. How expensive is the first-request miss?
+7. Can the origin survive a cold cache?
+8. Do we need an origin shield?
+9. Which content belongs at edge locations?
+10. Which content belongs at regional locations?
+11. Can any logic run safely at the edge?
+12. Do we need multiple CDN providers?
+13. Should content use push, pull, or hybrid delivery?
+14. How will objects be invalidated?
+15. How quickly must global invalidation complete?
+16. Does content vary by user?
+17. Does content vary by region?
+18. Can pages be split into cacheable fragments?
+19. Which cache-key dimensions are required?
+20. What prevents cross-user content leakage?
+
+---
+
+# 99. Video Streaming Design Checklist
+
+Ask:
+
+1. Which devices are supported?
+2. Which screen sizes are common?
+3. Which network conditions are common?
+4. What startup latency is acceptable?
+5. How much buffering is acceptable?
+6. What segment duration should be used?
+7. Which resolutions are required?
+8. Which bitrates are required?
+9. Which content should be pushed?
+10. Which content should be pulled?
+11. Which variants need regional placement?
+12. Can rare variants use just-in-time encoding?
+13. How is buffer health measured?
+14. How is ABR quality selected?
+15. How are quality oscillations prevented?
+16. What QoE metrics trigger changes?
+17. Which regions need different encoding ladders?
+18. Can the origin survive segment cache misses?
+
+---
+
+# 100. Interview Question: What is a CDN?
+
+A CDN is a distributed network that delivers content through geographically distributed infrastructure closer or better connected to users.
+
+Modern CDNs provide more than caching.
+
+They can provide:
+
+- Intelligent routing
+- Edge caching
+- Origin shielding
+- Edge computing
+- Dynamic acceleration
+- Failover
+- Video delivery
+
+---
+
+# 101. Interview Question: Does CDN Always Use the Nearest Edge?
+
+No.
+
+A CDN can consider:
+
+```text
+Latency
+Load
+Health
+Content Availability
+Peering
+```
+
+The geographically nearest edge might be overloaded or poorly connected.
+
+---
+
+# 102. Interview Question: What is Anycast?
+
+Anycast allows many locations to announce the same IP address.
+
+Internet routing directs users toward an appropriate location.
+
+```text
+Same IP
+  ↓
+Multiple CDN Locations
+```
+
+---
+
+# 103. Interview Question: What is Origin Shielding?
+
+Origin shielding adds another CDN cache layer before the origin.
+
+```text
+Edges
+ ↓
+Regional CDN
+ ↓
+Origin Shield
+ ↓
+Origin
+```
+
+If many edges miss the same object, the shield can consolidate those requests.
+
+This reduces origin load.
+
+---
+
+# 104. Interview Question: What is Edge Computing?
+
+Edge computing executes selected application logic near users at CDN edge locations.
+
+Examples include:
+
+- Authentication checks
+- A/B testing
+- Image processing
+- Simple APIs
+- Request transformations
+
+It reduces network distance and potentially origin load.
+
+---
+
+# 105. Interview Question: Pull vs Push CDN?
+
+Pull:
+
+```text
+User Requests
+     ↓
+CDN Miss
+     ↓
+Fetch Object
+     ↓
+Cache
+```
+
+Push:
+
+```text
+Predict Demand
+     ↓
+Place Object
+     ↓
+User Requests
+     ↓
+Immediate Hit
+```
+
+Pull favors storage efficiency.
+
+Push favors first-access performance.
+
+---
+
+# 106. Interview Question: What is Hybrid CDN Distribution?
+
+Hybrid combines:
+
+```text
+Hot Predictable Content → Push
+
+Long-Tail Content → Pull
+```
+
+It balances:
+
+- Performance
+- Storage
+- Bandwidth
+- Prediction accuracy
+
+---
+
+# 107. Interview Question: Can Dynamic Content Be Cached?
+
+Yes.
+
+Instead of caching an entire personalized page, cache reusable components.
+
+Examples:
+
+- Product descriptions
+- Images
+- Tax calculations
+- Country-specific catalogs
+- Recommendation groups
+- Stable fragments
+
+Techniques include:
+
+- ESI
+- Fragment caching
+- Regional caching
+- Partial-result caching
+- Intelligent cache keys
+
+---
+
+# 108. Interview Question: What is Adaptive Bitrate?
+
+Adaptive bitrate dynamically changes video quality according to current viewing conditions.
+
+```text
+Bandwidth Good
+     ↓
+Higher Quality
+
+Bandwidth Poor
+     ↓
+Lower Quality
+```
+
+Goal:
+
+```text
+Best Possible Quality
+Without Excessive Buffering
+```
+
+---
+
+# 109. Interview Question: HLS and DASH?
+
+HLS and DASH are adaptive streaming approaches that deliver video as independently requestable segments.
+
+Each video time interval can be available in multiple qualities.
+
+The player selects the appropriate segment quality based on current conditions.
+
+---
+
+# 110. Interview Question: What is an Encoding Ladder?
+
+An encoding ladder is a collection of video resolutions and bitrates prepared for adaptive streaming.
+
+Example:
+
+```text
+360p
+480p
+720p
+1080p
+4K
+```
+
+Each quality requires additional:
+
+- Encoding
+- Storage
+- CDN distribution
+
+Therefore the ladder must balance viewer experience with cost.
+
+---
+
+# 111. Interview Question: What is Just-in-Time Encoding?
+
+Just-in-time encoding generates additional video variants when demand justifies them.
+
+Instead of:
+
+```text
+Encode Everything Immediately
+```
+
+use:
+
+```text
+Encode Common Variants
+       ↓
+Observe Demand
+       ↓
+Encode More When Needed
+```
+
+This reduces wasted computing and storage.
+
+---
+
+# 112. Interview Question: What is QoE?
+
+QoE means:
+
+> Quality of Experience
+
+Important streaming QoE signals include:
+
+- Startup delay
+- Buffering
+- Quality switches
+- Average delivered quality
+- Playback failures
+- Viewer abandonment
+
+---
+
+# 113. Interview Scenario: Hundreds of Edges Overload Origin
+
+Problem:
+
+```text
+Many Edge MISSes
+       ↓
+Origin
+       ↓
+Overload
+```
+
+Likely missing architecture:
+
+> Origin Shield
+
+Design:
+
+```text
+Edges
+ ↓
+Shield
+ ↓
+Origin
+```
+
+---
+
+# 114. Interview Scenario: Scheduled Release is Slow Initially
+
+Problem:
+
+```text
+Pull-Only CDN
+     ↓
+Regional Cold Starts
+```
+
+Solution:
+
+```text
+Pre-position / Push
+```
+
+the predictable hot content before release.
+
+Keep long-tail content pull-based.
+
+---
+
+# 115. Interview Scenario: Huge Catalog Wastes Storage
+
+If the content catalog is huge and most objects are rarely accessed:
+
+Use:
+
+```text
+Pull Distribution
+```
+
+because storage follows actual demand.
+
+---
+
+# 116. Interview Scenario: Personalized Product Page
+
+Do NOT cache the complete page globally.
+
+Split into:
+
+```text
+Description → Cache
+
+Images → Cache
+
+Inventory → Dynamic
+
+Price → Strong Freshness
+
+Cart → User-Specific
+```
+
+Then compose the appropriate response.
+
+---
+
+# 117. Interview Scenario: Users Receive Another Region's Content
+
+Likely problem:
+
+```text
+Incorrect Cache Key
+```
+
+Example bad key:
+
+```text
+catalog
+```
+
+Correct approach might require:
+
+```text
+catalog:country:IN
+```
+
+depending on what changes the response.
+
+---
+
+# 118. Interview Scenario: Mobile Region Buffers Frequently
+
+Possible improvements:
+
+- Add lower-resolution variants
+- Add lower bitrate variants
+- Improve compression
+- Adjust ABR behavior
+- Increase local segment placement
+- Measure mobile-specific QoE
+
+Do not solve buffering by blindly increasing video quality.
+
+---
+
+# 119. Interview Scenario: CDN Provider Goes Down
+
+Use a multi-CDN strategy when provider-level resilience is required.
+
+```text
+CDN A ❌
+ ↓
+Traffic Steering
+ ↓
+CDN B ✅
+```
+
+Ensure:
+
+- Backup content availability
+- Consistent routing
+- Compatible invalidation
+- Provider health monitoring
+
+---
+
+# 120. Major Trade-Off: Geographic Distance vs Network Performance
+
+```text
+Nearest Edge
+```
+
+may have:
+
+```text
+Congestion
+High Load
+Poor Peering
+```
+
+while a slightly farther edge may provide better latency.
+
+Therefore prioritize:
+
+```text
+Real Delivery Performance
+```
+
+not geography alone.
+
+---
+
+# 121. Major Trade-Off: Direct Origin vs Origin Shield
+
+Without shield:
+
+```text
+Lower Complexity
+```
+
+but:
+
+```text
+More Origin Requests
+```
+
+With shield:
+
+```text
+More CDN Layers
+```
+
+but:
+
+```text
+Better Origin Protection
+```
+
+---
+
+# 122. Major Trade-Off: Single CDN vs Multi-CDN
+
+Single CDN:
+
+```text
+Simpler
+Less Operational Complexity
+```
+
+Multi-CDN:
+
+```text
+Better Provider Redundancy
+Potential Performance Optimization
+Potential Cost Optimization
+More Operational Complexity
+```
+
+---
+
+# 123. Major Trade-Off: Full Page vs Fragment Cache
+
+Full page:
+
+```text
+Fast
+Simple Read
+High Reuse
+```
+
+but difficult when personalization exists.
+
+Fragment caching:
+
+```text
+Better Personalization
+Selective Invalidation
+```
+
+but requires:
+
+```text
+Assembly
+Coordination
+More Complexity
+```
+
+---
+
+# 124. Major Trade-Off: User-Specific vs Group Cache
+
+User-specific:
+
+```text
+High Personalization
+Low Sharing
+More Storage
+```
+
+Group-based:
+
+```text
+Better Sharing
+Higher Hit Ratio
+```
+
+but only safe when users in the group genuinely require equivalent results.
+
+---
+
+# 125. Major Trade-Off: More Video Variants
+
+More variants provide:
+
+```text
+Better Network Adaptation
+```
+
+but increase:
+
+```text
+Encoding
+Storage
+Distribution
+Operational Cost
+```
+
+Therefore choose ladders based on observed demand.
+
+---
+
+# 126. Quick Revision: CDN
+
+```text
+User
+ ↓
+Intelligent Routing
+ ↓
+Edge CDN
+ ↓
+Regional CDN
+ ↓
+Origin Shield
+ ↓
+Origin
+```
+
+---
+
+# 127. Quick Revision: Intelligent Routing
+
+Do not route using only:
+
+```text
+Distance
+```
+
+Consider:
+
+```text
+Latency
+Load
+Health
+Content Availability
+Peering
+```
+
+---
+
+# 128. Quick Revision: CDN Tiers
+
+```text
+Tier 1
+ ↓
+Edge
+ ↓
+Hot Content
+```
+
+```text
+Tier 2
+ ↓
+Regional
+ ↓
+Larger Content Library
+```
+
+```text
+Tier 3
+ ↓
+Origin Shield
+ ↓
+Origin Protection
+```
+
+---
+
+# 129. Quick Revision: Origin Shield
+
+```text
+Many Edge MISSes
+       ↓
+Origin Shield
+       ↓
+One / Fewer Origin Fetches
+```
+
+Purpose:
+
+```text
+Protect Origin
+```
+
+---
+
+# 130. Quick Revision: Push vs Pull
+
+```text
+PULL
+
+Request
+ ↓
+MISS
+ ↓
+Fetch
+ ↓
+Cache
+```
+
+Advantages:
+
+```text
+Storage Efficiency
+```
+
+Problem:
+
+```text
+First-Request Penalty
+```
+
+Push:
+
+```text
+Predict Demand
+ ↓
+Pre-position Content
+ ↓
+Request
+ ↓
+Immediate Hit
+```
+
+Advantage:
+
+```text
+Fast First Access
+```
+
+Problem:
+
+```text
+Wasted Placement
+```
+
+---
+
+# 131. Quick Revision: Hybrid CDN
+
+```text
+Popular + Predictable
+        ↓
+       PUSH
+```
+
+```text
+Long Tail + Unpredictable
+        ↓
+       PULL
+```
+
+---
+
+# 132. Quick Revision: Static vs Dynamic
+
+Static:
+
+```text
+Long TTL
+Versioned URL
+High Reuse
+```
+
+Dynamic:
+
+```text
+Fragments
+Partial Results
+Regional Variants
+Intelligent Cache Keys
+Rapid Invalidation
+```
+
+---
+
+# 133. Quick Revision: Dynamic Page
+
+```text
+Page
+ ├── Static Fragment → Cache
+ ├── Static Fragment → Cache
+ ├── Regional Fragment → Regional Cache
+ ├── Dynamic Fragment → Backend
+ └── User Fragment → User-Specific
+```
+
+Assemble:
+
+```text
+Final Page
+```
+
+---
+
+# 134. Quick Revision: Video Streaming
+
+```text
+Source Video
+     ↓
+Encoding Ladder
+     ↓
+Segmentation
+     ↓
+HLS / DASH
+     ↓
+CDN
+     ↓
+ABR Player
+```
+
+---
+
+# 135. Quick Revision: Adaptive Bitrate
+
+```text
+Start Playback Quickly
+        ↓
+Measure Bandwidth
+        ↓
+Check Buffer
+        ↓
+Choose Next Quality
+        ↓
+Download Segment
+        ↓
+Repeat
+```
+
+---
+
+# 136. Quick Revision: Video Trade-Off
+
+```text
+Higher Quality
+     ↑
+More Bandwidth
+     ↑
+Higher Buffering Risk
+```
+
+Therefore:
+
+```text
+Best Quality
+     ≠
+Highest Resolution
+```
+
+The goal is:
+
+```text
+Best Sustainable Viewer Experience
+```
+
+---
+
+# 137. Quick Revision: Video Cost
+
+```text
+Source Video
+     ↓
+Multiple Resolutions
+     ↓
+Multiple Bitrates
+     ↓
+Many Segments
+     ↓
+Many CDN Copies
+```
+
+Therefore:
+
+```text
+More Variants
+     =
+More Cost
+```
+
+Use:
+
+- Regional ladders
+- Predictive placement
+- Pull delivery
+- Just-in-time encoding
+
+to control cost.
+
+---
+
+# 138. Quick Revision: QoE
+
+Measure:
+
+```text
+Startup Time
+
+Buffering
+
+Quality Switching
+
+Average Quality
+
+Playback Errors
+
+Abandonment
+```
+
+Remember:
+
+```text
+Server Healthy
+     ≠
+Viewer Happy
+```
+
+---
+
+# 139. Top 10 Points to Remember
+
+## 1. CDN is more than static caching.
+
+Modern CDNs perform:
+
+```text
+Caching
+Routing
+Origin Protection
+Edge Computing
+Failover
+Video Delivery
+```
+
+---
+
+## 2. Nearest does not always mean fastest.
+
+Consider:
+
+```text
+Latency
+Load
+Content Availability
+Health
+Peering
+```
+
+---
+
+## 3. Use tiered CDN architecture.
+
+```text
+Edge
+ ↓
+Regional
+ ↓
+Origin Shield
+ ↓
+Origin
+```
+
+---
+
+## 4. Protect the origin.
+
+```text
+Many Misses
+ ↓
+Shield
+ ↓
+Fewer Origin Requests
+```
+
+---
+
+## 5. Use edge computing selectively.
+
+Good:
+
+```text
+Small
+Fast
+Low-Latency Logic
+```
+
+Avoid blindly moving complex consistency-sensitive workflows to the edge.
+
+---
+
+## 6. Pull favors storage efficiency.
+
+```text
+Demand
+ ↓
+Fetch
+ ↓
+Cache
+```
+
+But the first request is slower.
+
+---
+
+## 7. Push favors first-access performance.
+
+```text
+Predict
+ ↓
+Pre-position
+ ↓
+Instant Local Access
+```
+
+But inaccurate prediction wastes resources.
+
+---
+
+## 8. Hybrid is often best.
+
+```text
+Hot Content → Push
+
+Long Tail → Pull
+```
+
+---
+
+## 9. Dynamic content can still be cached.
+
+Use:
+
+```text
+Fragments
+Partial Results
+Regional Variants
+Grouped Personalization
+Intelligent Keys
+```
+
+---
+
+## 10. Video experience is about more than resolution.
+
+Measure:
+
+```text
+Startup
+Buffering
+Quality Changes
+Device Experience
+Abandonment
+```
+
+---
+
+# 140. Final Architect Mental Model
+
+Do NOT think:
+
+```text
+Users are far away
+      ↓
+Add CDN
+      ↓
+Problem Solved
+```
+
+Think:
+
+```text
+Where are the users?
+        ↓
+What content do they request?
+        ↓
+How large is the content?
+        ↓
+How often does it change?
+        ↓
+Is demand predictable?
+        ↓
+Which CDN location should receive the request?
+        ↓
+What are latency and network conditions?
+        ↓
+Does the edge already have the content?
+        ↓
+Should the object live at Tier 1 or Tier 2?
+        ↓
+What happens when the edge misses?
+        ↓
+Does an origin shield protect the backend?
+        ↓
+Should the object be pushed or pulled?
+        ↓
+Can dynamic content be split into fragments?
+        ↓
+Which cache-key dimensions are required?
+        ↓
+How is stale content invalidated globally?
+        ↓
+Do we need edge computing?
+        ↓
+Do we need multiple CDNs?
+        ↓
+For video, which quality variants are needed?
+        ↓
+How should ABR choose the next segment?
+        ↓
+Which variants should be pushed?
+        ↓
+Which variants should be pulled?
+        ↓
+Can rare variants use just-in-time encoding?
+        ↓
+What does actual viewer QoE show?
+        ↓
+Measure and Optimize
+```
+
+---
+
+# 141. Final Summary
+
+A traditional CDN can be explained as:
+
+```text
+Content
+   ↓
+Cached Near User
+   ↓
+Lower Latency
+```
+
+But a modern CDN is much more:
+
+```text
+                Modern CDN
+                     │
+        ┌────────────┼────────────┐
+        ↓            ↓            ↓
+     Routing       Caching    Edge Compute
+        │            │            │
+        └────────────┼────────────┘
+                     ↓
+              Origin Protection
+                     ↓
+               Global Delivery
+```
+
+The content path may look like:
+
+```text
+User
+ ↓
+Intelligent Routing
+ ↓
+Tier 1 Edge
+ ↓
+Tier 2 Regional
+ ↓
+Origin Shield
+ ↓
+Origin
+```
+
+For distribution:
+
+```text
+Predictable Hot Content
+         ↓
+        PUSH
+```
+
+```text
+Unpredictable Long Tail
+         ↓
+        PULL
+```
+
+For mixed workloads:
+
+```text
+HYBRID
+```
+
+For dynamic content:
+
+```text
+Full Dynamic Page
+       ↓
+Break into Reusable Pieces
+       ↓
+Fragments
+Regional Variants
+Partial Results
+Grouped Personalization
+       ↓
+Intelligent Cache Keys
+       ↓
+Fast Invalidation
+```
+
+For video:
+
+```text
+Source Video
+     ↓
+Encoding Ladder
+     ↓
+Multiple Bitrates
+     ↓
+Segments
+     ↓
+HLS / DASH
+     ↓
+CDN
+     ↓
+ABR Player
+```
+
+The player continuously balances:
+
+```text
+Network Speed
+      +
+Buffer Health
+      +
+Device Capability
+      +
+Screen Size
+      +
+Startup Time
+      +
+Quality
+```
+
+CDN architecture must balance:
+
+```text
+Latency
++
+Origin Protection
++
+Cache Reuse
++
+Storage
++
+Bandwidth
++
+Freshness
++
+Availability
++
+Cost
++
+Viewer Experience
+```
+
+The most important principle is:
+
+> **A CDN is not simply about moving content geographically closer to users.**
+
+A strong architecture decides:
+
+```text
+WHERE should the request go?
+
+WHICH CDN tier should contain the content?
+
+WHAT happens when the content is missing?
+
+HOW is the origin protected?
+
+SHOULD the content be pushed or pulled?
+
+HOW should personalized content be cached safely?
+
+HOW quickly should old content be invalidated?
+
+SHOULD application logic execute at the edge?
+
+DO we need more than one CDN provider?
+
+FOR VIDEO, which quality should the user receive right now?
+
+HOW do we know the viewer is actually having a good experience?
+```
+
+Final rule:
+
+> **Place the right content at the right CDN tier, route requests using real network conditions, protect the origin from distributed misses, use push and pull according to demand, cache dynamic content only at safe reusable boundaries, and optimize video delivery around real viewer experience rather than maximum resolution.**
