@@ -1,0 +1,334 @@
+# YouTube System Design: Upload, Processing, Storage, Streaming, and Recommendations
+
+> These notes describe a YouTube-scale system-design exercise. The scale figures are assignment assumptions, and the proposed architecture is not a claim about YouTube's current internal implementation.
+
+## 1. Start With the Big Picture
+
+A video platform has three main flows:
+
+```text
+CREATOR FLOW
+Upload → Verify chunks → Process media → Validate → Publish
+
+VIEWER FLOW
+Search / Feed → Check access → Fetch manifest → Stream segments from CDN
+
+RECOMMENDATION FLOW
+Viewer interactions → Update features → Retrieve candidates → Rank → Serve feed
+```
+
+The key design choice is to **separate workloads with different bottlenecks**.
+
+| Stage | What it optimizes | Main bottleneck |
+|---|---|---|
+| Upload | Reliable transfer and resumability | Creator network and ingestion capacity |
+| Processing | Time to first playable version | Encoding compute and queue wait |
+| Storage and CDN | Durability, fast reads, and cost | Storage volume, replication, and delivery bandwidth |
+| Playback | Fast startup and smooth viewing | Throughput, buffer health, and CDN path |
+| Recommendations | Relevant results within a latency budget | Candidate retrieval, feature access, and model inference |
+
+**Why separate upload from playback?** A burst of long 4K uploads should not take bandwidth or compute away from people watching existing videos. If the encoders are overloaded, let optional processing queue up instead of degrading playback.
+
+## 2. Requirements and Capacity Estimation
+
+### Functional requirements
+
+- Upload short clips, multi-hour videos, and live streams.
+- Play videos on phones, browsers, and TVs at multiple quality levels.
+- Support search, recommendations, likes, comments, and subscriptions.
+- Enforce visibility, moderation, copyright, and regional availability rules.
+
+### Non-functional requirements
+
+- Resume interrupted uploads without restarting large files.
+- Keep media durable and playback highly available.
+- Minimize startup delay, buffering, and live latency.
+- Keep discovery responsive and recommendation features reasonably fresh.
+- Handle viral spikes without overwhelming origin storage.
+- Manage the cost of transcoding, storage, bandwidth, and ML inference.
+
+### Assignment-scale numbers
+
+- **500 hours of uploaded video per minute** means `500 × 60 × 24 = 720,000` hours of source video per day.
+- **1 billion hours watched per day** means about `1 billion ÷ 24 ≈ 41.7 million` concurrent streams **on average**. It does not tell us the peak.
+- **More than 2 billion logged-in monthly users** describes reach, not simultaneous traffic.
+- The assignment uses roughly **100 MB per upload** for illustrative sizing. To estimate bytes from uploaded video-hours, you still need average duration or average source bitrate.
+
+### What to estimate in an interview
+
+| Resource | Sizing inputs |
+|---|---|
+| Upload bandwidth | Files per second × average file size, or incoming video duration × source bitrate |
+| Video storage | Duration × sum of stored rendition bitrates, plus originals, audio, images, and replicas |
+| Viewer delivery bandwidth | Concurrent streams × average delivered bitrate |
+| Origin traffic | Requests and bytes that miss all CDN tiers |
+| Encoding workers | Incoming video duration, variants per video, and processing speed per variant |
+
+**Remember:** A video-hour is a measure of duration, not a byte count. One hour of low-bitrate video and one hour of high-bitrate 4K video have very different storage costs.
+
+## 3. Upload: Treat a Large File as a Durable Session
+
+### Why not one giant upload request?
+
+Suppose a creator uploads a **4 GB video**. If the connection drops at 95%, restarting the entire request wastes time and bandwidth. Instead, break the upload into independently retryable pieces.
+
+```text
+Create session → Choose ingestion site → Send chunks
+               → Verify and store each chunk → Record progress
+               → Finalize when all required chunks are present
+```
+
+### Step-by-step design
+
+1. **Choose an upload site.** Consider geography, network quality, load, and available ingestion or processing capacity. The physically closest site is not always the best.
+2. **Create an upload session.** Store the upload ID, creator and video IDs, expected chunks, verified progress, and chunk locations outside the individual upload server.
+3. **Transfer chunks independently.** Each chunk has an index or byte range and a checksum. The checksum verifies whether the received bytes match the expected bytes.
+4. **Acknowledge safely.** Confirm a chunk only after it has passed verification and is stored durably enough for the resume guarantee.
+5. **Resume.** The client asks which chunks are missing or invalid and resends only those. Retrying an already-confirmed chunk should not create a duplicate.
+6. **Finalize.** Verify that all required chunks are present, then assemble or register the complete source and enqueue remaining processing work.
+
+### Dry run: The upload server crashes
+
+A file has 100 chunks. The old server acknowledged chunks 1–79. It received chunk 80 but crashed before confirming it.
+
+- The client reconnects to a healthy server using the same upload ID.
+- The new server reads the durable session and checks which chunks were confirmed.
+- The client resends chunk 80 if needed and continues with chunks 81–100.
+- The upload resumes because **both the confirmed progress and the stored chunks** survived. Saving only a percentage such as `79% complete` would not be enough.
+
+### Queueing, early work, and special cases
+
+- **Processing queue:** Prioritize essential outputs and previously scheduled releases when necessary. Reserve capacity or increase priority with wait time so small creators and long jobs do not starve.
+- **Connection adaptation:** Adjust transfer behavior on slow or unstable networks. Resume is more valuable than repeatedly restarting an aggressive upload.
+- **Early processing:** Extract metadata, inspect available frames, or run preliminary scans when the file format and received bytes allow it. Early scanning does not replace required checks before publication.
+- **Scheduled release:** Upload and process ahead of time. Keep the video private until release and coordinate cache warming without exposing the content early.
+- **Live ingest:** The creator sends media continuously. Ingest, encoding, packaging, and delivery overlap; there is no completed file to wait for.
+
+**Monitor:** upload success, chunk retries, checksum failures, resume success, queue age, regional load, and time from upload start to first playable quality.
+
+## 4. Processing: Turn One Source Into Many Playable Outputs
+
+### Terms you should be able to distinguish
+
+| Term | Meaning |
+|---|---|
+| Codec | How media is compressed and decoded |
+| Container | How video, audio, and metadata are packaged together |
+| Transcoding | Converting the source into another encoded representation |
+| Rendition | One playable version, such as a particular resolution, bitrate, and codec |
+| Encoding ladder | The set of renditions available for adaptive playback |
+| Segment | A short piece of a rendition requested during streaming |
+| Manifest | Metadata describing available renditions and where to fetch their media |
+
+**Upload chunk vs. video segment:** An upload chunk is a piece of the **source file sent by the creator**. A playback segment is a piece of **encoded media fetched by the viewer**. They serve different purposes and do not have to match.
+
+### Content-aware encoding
+
+A talking-head lecture and a fast-moving gaming video can both be 1080p, but they do not need the same bitrate. The gaming clip may need more bits to preserve detail during motion.
+
+- Analyze source resolution, frame rate, bitrate, codec, motion, and scene complexity.
+- Choose a ladder that covers likely devices and connections without generating every possible combination.
+- Use content analysis or ML to improve the quality-to-file-size trade-off.
+- Distinguish **resolution** from **bitrate**: two 1080p renditions can have different file sizes and visual quality.
+
+### Processing workflow
+
+```text
+Analyze source → Build processing plan
+                      ├── Encode baseline video renditions
+                      ├── Encode optional higher-quality renditions
+                      ├── Generate audio, audio-only outputs, and waveform data
+                      ├── Select thumbnails and produce device-size variants
+                      └── Extract metadata and run moderation checks
+                                     ↓
+                       Validate outputs → Publish eligible media
+```
+
+- **Parallelism:** Independent renditions run on separate workers. A workflow tracks dependencies and completion instead of waiting for all tasks in sequence.
+- **Thumbnails:** Score representative frames for factors such as composition, contrast, and subject visibility. Create the sizes needed for different surfaces.
+- **Moderation:** Run automated policy, copyright, and spam checks alongside media work. A false positive can block legitimate content; a false negative can allow prohibited content through. Define review and publication rules for uncertain results.
+- **Validation:** Check output playback, audio/video sync, segment integrity, and manifest references. Do not advertise a rendition until it is playable and available.
+- **Progressive publication:** If required checks pass and a baseline is ready, publish that baseline first. Search indexing and discovery should respect the video's visibility state.
+- **Failure recovery:** Retry the failed rendition independently. If a 4K job repeatedly fails, try another worker or encoding configuration. Do not redo a valid 720p output.
+
+**Trade-off:** Publishing earlier gives creators and viewers faster access. Waiting for the full ladder gives more quality choices at launch. Scheduled releases may justify completing more work in advance.
+
+**Monitor:** queue age, time to first playable quality, time to full ladder, retries by codec, validation failures, moderation latency, and cost per encoded minute.
+
+## 5. Storage and CDN: Separate Durability From Delivery
+
+### What gets stored?
+
+One upload can produce the original source, multiple encoded renditions, many segments, audio tracks, thumbnails, manifests, and regional copies.
+
+- **Object storage** holds media bytes.
+- **Metadata storage** holds titles, ownership, visibility, processing state, and references to media.
+- **CDN caches** hold replaceable delivery copies near viewers. They are not the durable source of truth.
+
+### Hot vs. long-tail content
+
+| Decision | Hot or predictably popular | Cold or long-tail |
+|---|---|---|
+| Storage tier | Faster access and more serving capacity | Lower-cost storage |
+| Initial quality ladder | More renditions when demand justifies them | Small but usable baseline |
+| Geographic placement | Place copies near likely audiences | Fetch into regions when demand appears |
+| Edge distribution | Push or pre-warm selected segments | Pull through CDN tiers on miss |
+| Promotion | Keep resources available through peak demand | Promote automatically if demand rises |
+
+**Important distinction:** A low-viewership video can have fewer nearby **serving copies**, but its irreplaceable source still needs a durability policy. A derived rendition can be regenerated; a lost original may not be recoverable.
+
+### Cost controls
+
+- **Just-in-time quality generation:** Encode the baseline first. Generate expensive optional renditions only when demand justifies them. Viewers can use existing variants while the new ones are built.
+- **Deduplication:** Reuse identical media bytes where appropriate, while keeping upload ownership, permissions, and metadata separate. Similar-looking videos are not automatically interchangeable.
+- **Codec optimization:** Re-encode when expected storage and bandwidth savings justify compute cost and the target devices can decode the result.
+- **Regional placement:** Predict demand by audience, language, and region. Place copies near viewers, but enforce regional rights independently of where copies exist.
+- **Disaster recovery:** Choose redundancy based on loss impact and recovery requirements. A popular title may need more serving replicas; that is separate from backing up the source.
+
+### Worked scenario: A cold video goes viral
+
+1. Detect rising views and segment request rates.
+2. Use **origin shielding and request coalescing** to stop duplicate misses from overwhelming storage.
+3. Warm likely regions with the most requested **segments and renditions**, not necessarily every version of the entire video.
+4. Promote the video to a faster storage tier and add serving copies where needed.
+5. Generate missing quality levels if the demand is sustained.
+6. Check regional startup time, rebuffering, and origin load to see whether the changes helped.
+
+**Connection to the CDN chapter:** Warming is proactive. Shielding protects the origin even if you fail to predict the spike.
+
+## 6. Streaming: Optimize Quality and Delivery Separately
+
+### Watch request flow
+
+```text
+Viewer selects video → Fetch metadata and check eligibility
+                     → Fetch HLS playlist or DASH manifest
+                     → Request an initial segment through the CDN
+                     → Measure download speed and buffer
+                     → Choose the next segment's rendition
+```
+
+### Two decisions happen at the same time
+
+| Decision | Main owner | Inputs |
+|---|---|---|
+| Which rendition should I request next? | Player's adaptive bitrate logic (ABR) | Throughput, buffer, device capability, and recent stalls |
+| Which path should serve the request? | CDN or delivery backend | Node health, load, latency, regional conditions, and segment availability |
+
+### Dry run: Why the player lowers quality
+
+Suppose a video segment contains **4 seconds** of playback, and the player has **6 seconds** buffered.
+
+- If a segment takes **2 seconds** to download, the player spends 2 seconds of buffer and adds 4. The buffer grows from 6 to roughly 8 seconds.
+- If the next segment takes **5 seconds**, it adds only 4 seconds after spending 5. The buffer shrinks.
+- If slow downloads persist, the player switches to a lower bitrate so segments can arrive faster than playback consumes them.
+
+**ABR is not just a bandwidth test.** A nearly empty buffer calls for a safer choice than a healthy buffer. The player also avoids unnecessary switches when speed fluctuates briefly.
+
+### Buffering vs. prefetching
+
+- **Player buffering** downloads ahead for **one viewer**. More buffer helps against network drops, but downloading too far ahead wastes bandwidth if that viewer pauses, skips, or leaves.
+- **CDN prefetching** puts likely segments in a **shared edge cache** for many viewers. This can prevent a burst of identical origin requests.
+- **Predictive buffering** uses recent network and session behavior to adjust how far ahead the player fetches. Keep a baseline playback experience rather than letting behavioral predictions determine who receives reliable playback.
+
+### Live vs. on-demand
+
+| On-demand | Live |
+|---|---|
+| All segments can be prepared before watching | New media becomes available as it is produced |
+| Can use a larger buffer | Smaller buffer keeps playback closer to real time |
+| More room for retry and prefetch | Less time to recover before a stall |
+| Main experience goals: startup, quality, and smoothness | Same goals, plus capture-to-playback delay |
+
+### Fallbacks and monitoring
+
+If one segment request fails, use a bounded retry. Try a healthier CDN path, a lower rendition, or a supported alternate delivery path rather than retrying the same request indefinitely.
+
+**Measure viewer quality of experience (QoE):** time to first frame, rebuffering time and count, quality changes, delivered bitrate, playback failures, abandonment, and live latency. Break results down by **region, ISP, and device** so global averages do not hide local failures.
+
+## 7. Recommendations: Retrieve First, Rank Second
+
+### Why two stages?
+
+A detailed model cannot efficiently score the entire catalog on every feed request. First select a manageable set, then spend more computation on ordering it.
+
+```text
+Feed request
+    ↓
+Candidate generation: retrieve a few hundred plausible videos
+    ↓
+Ranking: score candidates with detailed user, video, and context features
+    ↓
+Final selection: enforce eligibility and adjust diversity / exposure
+    ↓
+Serve recommendations
+```
+
+### Stage 1: Candidate generation
+
+Pull candidates from multiple sources: subscriptions, regional trends, related videos, and collaborative filtering.
+
+- **Collaborative filtering:** Learns from behavior across users. If viewers who watch Java recursion tutorials often watch backtracking tutorials next, that relationship can help retrieve candidates.
+- **Embeddings:** Represent users or videos as numerical vectors. Similar vectors can help retrieve related videos without scoring every item individually.
+
+### Stage 2: Ranking and final selection
+
+- Use richer features: recent watch history, watch duration, skips, likes, topic, language, device, and time of day.
+- Enforce policy and regional availability. Relevance does not make an ineligible video eligible.
+- Balance **exploitation** (known interests) against **exploration** (unfamiliar but relevant content).
+- Avoid repeated topics or excessive concentration among already-popular creators. Measure creator exposure while preserving relevance.
+- Evaluate several outcomes together: engagement, completion, long-term satisfaction, diversity, creator exposure, advertiser needs, and policy guardrails.
+
+### Cold start
+
+| Case | What to use before enough history exists |
+|---|---|
+| New user | Eligible regional trends, language, session context, and early interactions |
+| New video | Title, description, audio, visual content, and limited exploration with relevant audiences |
+
+### Online features vs. offline training
+
+```text
+Views, skips, likes, and watch time → Event stream
+                                     ├── Online: refresh recent features and trends
+                                     └── Offline: build training data and train models
+```
+
+A recent watch can change the next feed through **fresh features** without retraining the whole model. If the feature store or ranking service fails, fall back to eligible trends or subscriptions rather than leaving the feed blank.
+
+**Experiment example:** A new model increases clicks but reduces completion, topic diversity, and exposure for smaller creators. Do not ship it based on click-through rate alone. Check the experiment guardrails, pause or roll back if needed, and revisit the ranking objective.
+
+## 8. Data Stores and Access Patterns
+
+| Data | Appropriate storage pattern |
+|---|---|
+| Raw videos, segments, audio, thumbnails | Durable object storage with CDN delivery |
+| Titles, visibility, ownership, status | Queryable video metadata store |
+| Upload progress and chunk references | Durable session store |
+| Pending transcodes and dependencies | Queue and workflow state store |
+| Comments and likes | High-write interaction stores |
+| Subscriptions | Relationship-oriented reads and writes |
+| Video search documents | Distributed search index |
+| Watch history and playback telemetry | Append-heavy events and analytics storage |
+| Fresh recommendation features and embeddings | Online feature store and retrieval index |
+
+**Design rule:** Search indexes, CDN caches, and recommendation features are derived views. Keep a clear source of truth for media, ownership, and visibility.
+
+## 9. Interview Practice: Explain the Failure, Then the Trade-off
+
+1. **An upload dies at 80%. What must survive?** The session, verified chunk references, and the chunks themselves. Resume only missing or invalid pieces.
+2. **4K encoding fails but 720p works. What happens?** Keep the validated baseline playable if publication gates pass. Retry only the failed 4K job.
+3. **A live event overloads the origin. What do you change?** Shield the origin, coalesce equivalent misses, and warm already-available hot objects. Future live segments cannot be preloaded before they exist.
+4. **The CDN is healthy, but one region reports buffering. What do you inspect?** Segment download time, provider and ISP paths, the available lower renditions, and player buffer behavior. Global uptime is not viewer QoE.
+5. **Why not generate every quality for every video?** Many variants will rarely be watched. Start with a useful baseline and spend more compute and storage when demand warrants it.
+6. **Why not rank every video for every user?** Catalog-wide detailed scoring is too expensive. Fast retrieval narrows the set before the ranker applies richer features.
+
+## 10. Quick Revision
+
+- **Upload:** Route by capacity and network quality. Verify chunks and persist progress so transfers can resume.
+- **Processing:** Analyze the video, choose a content-aware ladder, parallelize jobs, and validate before publication.
+- **Storage:** Protect the source. Tier, replicate, and warm serving copies according to demand.
+- **Streaming:** The player picks the next quality; the CDN picks the delivery path. Measure startup, stalls, and live delay.
+- **Recommendations:** Retrieve candidates, rank them, apply eligibility and diversity rules, and learn from feedback.
+
+> **Final mental model:** Make uploads resume instead of restart, processing run in parallel instead of waiting, hot videos move closer instead of overloading the origin, playback fall back instead of stalling, and recommendations learn from more than clicks.
