@@ -1,0 +1,1330 @@
+# Section 11: Message Queues, Delivery Guarantees, and Apache Kafka
+
+This section is about a practical system design problem: how do services work together when they cannot all be fast, available, and ready at the same time?
+
+The central idea is to separate **accepting work** from **finishing work**, then design explicitly for delays, retries, duplicates, and failures.
+
+> A broker can preserve a message. Only the complete workflow can guarantee the intended business outcome.
+
+---
+
+## Table of Contents
+
+1. #1-why-asynchronous-messaging-exists
+2. #2-message-queue-architecture
+3. #3-buffering-backpressure-and-scaling
+4. #4-point-to-point-queues
+5. #5-publish-subscribe-topics
+6. #6-queue-vs-topic-vs-hybrid
+7. #7-delivery-guarantees
+8. #8-idempotency-and-exactly-once-business-effects
+9. #9-kafka-as-a-retained-distributed-log
+10. #10-kafka-topics-partitions-keys-and-ordering
+11. #11-kafka-producers-replication-and-durability
+12. #12-kafka-consumers-offsets-and-commits
+13. #13-consumer-groups-parallelism-and-rebalancing
+14. #14-retention-and-replay
+15. #15-end-to-end-kafka-walkthrough
+16. #16-monitoring-and-troubleshooting
+17. #17-architecture-exercises-with-answers
+18. #18-interview-questions-and-common-mistakes
+19. #19-design-worksheets-and-quick-revision
+
+---
+
+## 1. Why Asynchronous Messaging Exists
+
+### 1.1 Start with a synchronous workflow
+
+Imagine a user uploads a video.
+
+The upload service might need to:
+
+1. Store the original video.
+2. Transcode it into multiple resolutions.
+3. Generate thumbnails.
+4. Extract metadata.
+5. Scan the content.
+6. Distribute approved assets through a CDN.
+
+If the upload API waits for every step, the user's request stays open until the workflow finishes.
+
+A slow transcoder delays the response. A timeout in the scanning service can make the upload look unsuccessful even if the original video was already stored.
+
+### 1.2 Separate acceptance from completion
+
+With asynchronous messaging, the upload API can:
+
+1. Validate the request.
+2. Store the original video and a durable record of the accepted work.
+3. Return a video ID and a status such as `PROCESSING`.
+4. Let background workers perform the expensive steps.
+5. Change the status to `READY` only when the required steps succeed.
+
+The user gets a faster response, but the video does not become ready any faster merely because a queue exists.
+
+**Acceptance latency** is the time until the user learns that the system accepted the work.
+
+**Completion latency** is the time until the requested business result is actually ready.
+
+### 1.3 What decoupling really means
+
+The producer and consumer do not have to be available at the same instant.
+
+- The producer can accept requests while a worker is temporarily offline.
+- The worker can process pending messages after it recovers.
+- The producer tier can scale for incoming requests.
+- The consumer tier can scale for processing throughput.
+
+This is **temporal decoupling**. It does not remove every dependency. Both sides still depend on the message schema, its meaning, and the agreed delivery behavior.
+
+### 1.4 What should remain synchronous?
+
+Keep a step synchronous when the caller cannot make a correct decision without its result.
+
+- Reject invalid upload requests before accepting them.
+- Do not show `PAYMENT_CONFIRMED` if payment is still pending.
+- Do not assume a queue can make a multi-service operation atomic.
+- Do not put an immediate read behind a background queue if the user needs the result now.
+
+> Async messaging changes where failure is handled: from the immediate request path to a durable processing path with observable retries and recovery.
+
+---
+
+## 2. Message Queue Architecture
+
+### 2.1 The three main roles
+
+| Role | Responsibility | Example |
+|---|---|---|
+| Producer | Creates and publishes a valid message | Order service publishes a payment task |
+| Broker | Stores, routes, or retains messages according to policy | Queue holds payment tasks during a slowdown |
+| Consumer | Reads a message, applies the business operation, and records progress | Payment worker charges an order and acknowledges the task |
+
+### 2.2 Message lifecycle
+
+1. A client requests a business action.
+2. The producer validates the request.
+3. The producer creates a message with the information required to process it.
+4. The broker accepts the message according to its configured durability policy.
+5. A consumer receives or polls for the message.
+6. The consumer performs the business operation.
+7. The consumer makes the result durable.
+8. The consumer acknowledges the message or commits its progress.
+9. Failed work is retried, delayed, or moved to an investigation path.
+10. Monitoring tracks how long accepted work takes to finish.
+
+### 2.3 What belongs in a message?
+
+A payment task might carry:
+
+- `messageId`: identifies this message for tracing or deduplication.
+- `operationId`: identifies the logical charge across retries.
+- `orderId`: identifies the order.
+- `type`: for example, `ChargeOrder`.
+- `schemaVersion`: helps producers and consumers evolve independently.
+- `createdAt`: supports age and latency measurements.
+- `correlationId`: connects the message to the originating workflow.
+- `payload`: the data needed for processing, or a reference to it.
+
+A message ID and a business operation ID are not always interchangeable. Two messages can represent the same logical charge if the producer recreated the message after a timeout.
+
+### 2.4 Two different acknowledgements
+
+**Producer acknowledgement:** The broker confirms the write according to the broker's durability policy.
+
+**Consumer acknowledgement:** The consumer tells the broker that processing reached the agreed completion point.
+
+A broker acknowledgement does not mean the payment succeeded. It means the payment task was accepted at the messaging layer.
+
+### 2.5 The gap between saving state and publishing
+
+Suppose an order service saves an order and then publishes `OrderCreated`.
+
+- If the database write succeeds but publishing fails, the order exists and downstream services may never hear about it.
+- If the event is published before the database transaction commits, consumers might react to an order that never becomes durable.
+
+One design is a **transactional outbox**:
+
+1. Save the order and an outbox record in the same database transaction.
+2. Have a separate publisher relay the outbox record to the broker.
+3. Mark or track the outbox record as published after the broker accepts it.
+4. Make consumers duplicate-safe because the relay can publish again after a crash.
+
+This makes acceptance durable without requiring the database and broker to share one transaction.
+
+### 2.6 Workflow status
+
+Use statuses that reflect business reality.
+
+- `ACCEPTED`: The system has durably accepted responsibility.
+- `PROCESSING`: One or more required steps are underway.
+- `COMPLETED`: The intended result is durable.
+- `FAILED`: The workflow cannot complete without a new attempt or intervention.
+
+The exact status names depend on the product. What matters is that an acceptance response does not imply completion.
+
+---
+
+## 3. Buffering, Backpressure, and Scaling
+
+### 3.1 Load leveling
+
+A queue absorbs the difference between how quickly work arrives and how quickly workers finish it.
+
+For a short period:
+
+- If arrival rate is higher than completion rate, backlog grows.
+- If completion rate is higher than arrival rate, backlog shrinks.
+- If the rates are equal, an existing backlog does not drain.
+
+The queue smooths the rate seen by the downstream service. It does not remove any of the work.
+
+### 3.2 Worked example: A sale traffic burst
+
+Assume a payment queue starts empty:
+
+- Incoming rate during the burst: `500 messages/second`.
+- Sustainable completion rate: `300 messages/second`.
+- Burst duration: `60 seconds`.
+- Incoming rate after the burst: `200 messages/second`.
+
+Backlog added during the burst:
+
+`(500 - 300) × 60 = 12,000 messages`
+
+Net drain rate after the burst:
+
+`300 - 200 = 100 messages/second`
+
+Approximate catch-up time:
+
+`12,000 / 100 = 120 seconds`
+
+This estimate assumes steady rates and similar message costs. Retries, slow external calls, and uneven task sizes can change the result.
+
+### 3.3 Failure buffering
+
+If payment workers are offline for five minutes, a durable queue can preserve accepted payment tasks.
+
+Recovery requires more than restarting the workers:
+
+- Messages must still exist when workers return.
+- The downstream payment system must be healthy enough to handle catch-up traffic.
+- Completion rate must exceed the ongoing arrival rate.
+- Retries must not repeat charges.
+- Users must be able to distinguish `PAYMENT_PENDING` from `PAID`.
+
+The Shopify Black Friday example in the handout illustrates this principle. The queue buys time; durability, safe retries, and sufficient recovery capacity protect the orders.
+
+### 3.4 Backpressure
+
+**Buffering** stores temporary excess work.
+
+**Backpressure** controls what happens when the system cannot safely keep accepting work at the current rate.
+
+Possible responses:
+
+- Rate-limit a producer or tenant.
+- Defer non-urgent jobs.
+- Shed low-value telemetry before rejecting critical work.
+- Reject new requests before claiming acceptance when capacity is exhausted.
+- Add workers if worker capacity is the actual bottleneck.
+- Slow retries when a shared dependency is already overloaded.
+
+A queue without a backpressure policy can turn an immediate overload into a much larger delayed outage.
+
+### 3.5 When adding consumers helps
+
+Add workers when:
+
+- Tasks can run independently.
+- The workers are the bottleneck.
+- The database or external API can absorb the extra concurrency.
+- The broker can distribute the work to additional workers.
+- Completion latency improves as concurrency increases.
+
+Adding workers may make things worse if all workers are already waiting on the same overloaded database or rate-limited payment API.
+
+### 3.6 Depth, age, and throughput
+
+| Metric | Question it answers | Example interpretation |
+|---|---|---|
+| Queue depth | How much work is waiting? | 12,000 payment tasks are pending |
+| Oldest-message age | How long has the oldest pending work waited? | A task has waited longer than the payment SLA |
+| Arrival rate | How fast is new work coming in? | 500 tasks arrive per second |
+| Completion rate | How fast is useful work finishing? | Only 300 tasks complete per second |
+| Retry rate | How much effort is being spent repeating work? | A dependency failure is causing retry amplification |
+
+A queue with 10,000 fresh messages can be healthier than a queue with one critical message stuck for hours.
+
+The Twitter timeline example illustrates a related design choice: queue the timeline work that can tolerate delay, but do not assume every user-facing read can wait behind a backlog.
+
+---
+
+## 4. Point-to-Point Queues
+
+### 4.1 The shared to-do list model
+
+A point-to-point queue answers:
+
+> Which worker should perform this task?
+
+Suppose five email workers share a queue with three tasks:
+
+- `SendWelcomeEmail(user-101)`
+- `SendWelcomeEmail(user-102)`
+- `SendWelcomeEmail(user-103)`
+
+The workers compete for tasks. The design intends one worker to handle each task attempt, not five workers to send the same email.
+
+### 4.2 Competing consumers
+
+Consumers in the same worker pool divide the pending work.
+
+- More workers can increase throughput for independent tasks.
+- Faster workers may complete more work than slower workers.
+- Exact distribution depends on the broker's dispatch and prefetch behavior.
+- Do not assume the broker distributes work perfectly evenly.
+
+### 4.3 One owner does not mean one lifetime attempt
+
+Consider this sequence:
+
+1. Worker A receives `ChargeOrder(order-42)`.
+2. Worker A charges the customer.
+3. Worker A crashes before acknowledging the task.
+4. The broker makes the task available again.
+5. Worker B receives it.
+
+The queue did its job by recovering unacknowledged work. The payment system still needs idempotency so Worker B does not charge the customer again.
+
+**Task ownership** and **delivery guarantee** are separate decisions.
+
+### 4.4 Good fits
+
+- Sending one email for a requested action.
+- Generating one image thumbnail.
+- Processing an individual order job.
+- Running a background export.
+- Calling a rate-limited API from a controlled worker pool.
+
+### 4.5 Handling repeated failures
+
+Not every error should be retried immediately.
+
+- A temporary timeout can justify a delayed retry.
+- A malformed payload needs validation or investigation.
+- A dependency outage calls for backoff to avoid multiplying traffic.
+- A message that repeatedly fails can be parked in a **dead-letter queue (DLQ)** or another investigation path.
+
+A DLQ is not a successful outcome. Monitor it, record why each message failed, and define who can safely redrive it.
+
+---
+
+## 5. Publish-Subscribe Topics
+
+### 5.1 The announcement model
+
+A topic answers:
+
+> Which independent services care that this event happened?
+
+A producer publishes `UserSignedUp` once.
+
+Different subscribers can react independently:
+
+- Email sends a welcome message.
+- Analytics records the signup.
+- Recommendations initializes a profile.
+- Sales receives a notification if the signup meets its criteria.
+
+The signup service does not need to call every downstream service synchronously.
+
+### 5.2 Event vs command
+
+| Concept | Meaning | Example |
+|---|---|---|
+| Command or task | Do this work | `SendWelcomeEmail` |
+| Event | This already happened | `UserSignedUp` |
+
+An event describes a fact. Each subscriber decides what action, if any, to take.
+
+### 5.3 Independent subscriber progress
+
+Publishing an event successfully does not mean every subscriber processed it successfully.
+
+For one `RideCompleted` event:
+
+- Billing might finish charging the rider.
+- Driver payouts might be waiting on an external dependency.
+- Ratings might have sent a feedback request.
+- Analytics might still be catching up from an earlier outage.
+
+Monitor each subscription or consumer group independently.
+
+### 5.4 Slow and offline subscribers
+
+A **durable subscription** preserves enough delivery state or history for a subscriber to catch up after an outage, within the applicable retention limits.
+
+A **lossy subscription** intentionally allows some events to be missed.
+
+Use the business consequence to choose:
+
+- Critical message delivery in the Slack-style example should not silently miss events.
+- Non-critical analytics may tolerate a small amount of loss.
+- Billing and payout reactions need both catch-up and duplicate protection.
+
+### 5.5 Loose coupling still needs a contract
+
+The producer may not know which services subscribe, but subscribers still depend on:
+
+- The event name.
+- Field names and types.
+- The meaning of the event.
+- When the event is emitted.
+- The expected delivery and ordering behavior.
+
+Adding an optional field is different from changing the meaning of an existing field. Treat event schema and semantics as an interface.
+
+### 5.6 Netflix-style content fan-out
+
+After a title is ready, publish `ContentReady`.
+
+- Search indexes the title.
+- Recommendations refreshes its catalog.
+- A distribution workflow starts or schedules CDN work.
+
+One slow subscriber should not block unrelated subscribers. If CDN distribution is required before the title is visible to users, track that requirement explicitly rather than assuming publication means the workflow is complete.
+
+---
+
+## 6. Queue vs Topic vs Hybrid
+
+| Requirement | Point-to-point queue | Publish-subscribe topic |
+|---|---|---|
+| Primary purpose | Distribute tasks | Broadcast events |
+| Who processes a message? | One worker per attempt | Each interested subscription independently |
+| What does adding a worker do? | Divides the same backlog | Divides work only if added within an existing subscriber's worker pool |
+| What does adding a subscription do? | Not the main scaling mechanism | Adds another independent reaction |
+| Example | `GenerateThumbnail` | `VideoUploaded` |
+
+### 6.1 Hybrid design
+
+A common pattern is to publish an event and let each subscriber create its own work tasks.
+
+Example:
+
+1. The video service publishes `VideoUploaded`.
+2. The media subscriber creates transcoding jobs.
+3. The safety subscriber creates a scanning job.
+4. Each subscriber has its own queue, worker pool, retry policy, and backlog metrics.
+5. A workflow record tracks the required results before marking the video `READY`.
+
+The topic handles fan-out. The queues handle controlled execution.
+
+### 6.2 Uber-style ride request
+
+A ride request can trigger driver discovery, pricing, and risk checks in parallel.
+
+One competing-consumer queue with one message is not enough if all three reactions must run.
+
+Two possible designs:
+
+- Publish `RideRequested` to three independent subscribers.
+- Have an orchestrator create three explicit work messages and track their results.
+
+Choose based on whether the producer needs to coordinate completion or simply announce that the ride request happened.
+
+### 6.3 Quick selection rule
+
+- **One worker should do this task:** Start with a queue.
+- **Several services should react to this event:** Start with a topic.
+- **Several services need replayable history at scale:** Consider a retained log such as Kafka.
+- **Several reactions each need controlled execution:** Combine a topic with subscriber-specific queues.
+
+---
+
+## 7. Delivery Guarantees
+
+### 7.1 Start with the consequence of failure
+
+Ask:
+
+1. What happens if this message is lost?
+2. What happens if it is processed twice?
+3. What happens if it is delayed?
+4. Which layer is making the guarantee: broker delivery, processing attempts, or business effects?
+
+| Guarantee | What can happen? | Example |
+|---|---|---|
+| At-most-once | Zero or one delivery or processing attempt within the stated scope | Replaceable game position updates |
+| At-least-once | Redelivery or repeated processing is possible | An order task that should survive a transient failure |
+| Exactly-once business effect | One logical operation changes business state once despite retries | One charge for a payment operation |
+
+### 7.2 At-most-once
+
+The design avoids retrying in situations where retry could duplicate delivery or processing.
+
+A message may be lost if a network, broker, or consumer fails at the wrong moment.
+
+The lecture's simple example is sending without waiting for confirmation or retrying. That is one implementation approach, not the definition of every at-most-once system.
+
+Good fit:
+
+- A game sends a player's position every `50 ms`.
+- The next update supersedes the missing update.
+- Waiting for confirmation on every update may hurt responsiveness more than occasional loss.
+
+Poor fit:
+
+- A payment request that cannot be reconstructed.
+- An inventory reservation that must be accounted for.
+- A critical action where missing one message is unacceptable.
+
+### 7.3 At-least-once
+
+The system retries or redelivers when it cannot confirm the required progress.
+
+The benefit is recovery from transient failure. The trade-off is that the same logical work can run more than once.
+
+Do not read this as an unconditional promise that every message succeeds. Retention expiry, retry limits, permanent failures, or an unhandled DLQ can still prevent the business outcome.
+
+### 7.4 Why duplicates happen
+
+1. A worker receives a message.
+2. It applies the business change successfully.
+3. It crashes before acknowledging, or the acknowledgement is lost.
+4. The broker cannot tell whether the change happened.
+5. The broker redelivers the message.
+6. The next worker must detect whether the operation already succeeded.
+
+The timeout means **outcome unknown**, not necessarily **operation failed**.
+
+### 7.5 Exactly-once business effect
+
+The goal is not to make every network request occur once. The goal is to make the intended business change occur once.
+
+Examples:
+
+- One payment operation charges the customer once.
+- One reservation request reduces available inventory once.
+- One transfer operation moves the intended amount once.
+
+Achieving this across independently failing systems requires a clear transaction boundary, a stable operation ID, and a way to resolve ambiguous outcomes.
+
+### 7.6 Choosing a guarantee
+
+- If newer data replaces older data and occasional loss is acceptable, consider at-most-once.
+- If losing accepted work is worse than seeing a repeat, use at-least-once with duplicate-safe processing.
+- If both loss and duplication are unacceptable, design and verify the end-to-end business effect.
+- Choose the simplest guarantee that satisfies the actual requirement, not the strongest label.
+
+---
+
+## 8. Idempotency and Exactly-Once Business Effects
+
+### 8.1 What idempotency means
+
+An operation is idempotent when repeating the same logical operation leaves the relevant business state as if it ran once.
+
+| Operation | Safe to repeat as written? | Why? |
+|---|---|---|
+| `Set status = PREMIUM` | Often, for the state change itself | Repeating the assignment leaves the same value |
+| `Add 10 to balance` | No | Every repeat changes the balance |
+| `Create reservation for operation reserve-42` | Only if the operation ID is enforced | Repeats must resolve to the original reservation |
+
+Even a state-setting operation may have non-idempotent side effects. Setting `PREMIUM` twice is not safe if it sends a second welcome gift each time.
+
+### 8.2 Stable operation IDs
+
+For a payment, use an identifier such as `charge-order-42-attempt-1` for the same intended charge.
+
+- Reuse it after a timeout when the first outcome is unknown.
+- Do not generate a fresh ID for every transport retry.
+- Use a new ID only for a genuinely distinct business operation.
+- Keep duplicate-detection history long enough for the supported retry or replay window.
+
+### 8.3 Why a simple check is not enough
+
+This sequence is unsafe if two workers run it concurrently:
+
+1. Check whether `operationId` exists.
+2. See that it does not exist.
+3. Apply the business change.
+4. Insert the operation ID.
+
+Both workers can pass step 2 before either inserts the ID.
+
+A second failure mode: the worker applies the change, then crashes before saving the ID. The next worker sees no record and repeats the change.
+
+### 8.4 Same-database transaction pattern
+
+For an inventory reservation stored in one database:
+
+1. Start a transaction.
+2. Claim the operation ID using a unique constraint.
+3. If the operation already exists, return or recognize its recorded result.
+4. If this is the first execution, reserve inventory and record the result.
+5. Commit the operation record and inventory change together.
+6. Acknowledge the message only after the commit succeeds.
+
+The uniqueness constraint handles competing attempts. The transaction prevents the reservation and its deduplication record from becoming durable separately.
+
+### 8.5 External payment provider pattern
+
+A local database transaction cannot roll back a charge that an external provider already accepted.
+
+A safer workflow is:
+
+1. Store a stable payment operation ID.
+2. Send that ID as the provider's idempotency key if the provider supports it.
+3. If the call times out, treat the charge as `UNKNOWN` or `PENDING`.
+4. Retry with the same key or reconcile using the provider's lookup mechanism.
+5. Persist the confirmed outcome before acknowledging the task.
+6. Escalate unresolved cases rather than issuing a new charge blindly.
+
+The provider's idempotency and lookup behavior must match the retry window. A local `processed_messages` table alone cannot guarantee an external charge occurs once.
+
+### 8.6 Crash-window summary
+
+| Crash point | What happens next? | Required protection |
+|---|---|---|
+| Before the business change | Work can be retried | Do not acknowledge too early |
+| After a local change but before a separate dedup write | A retry can repeat the change | Commit the change and dedup record atomically |
+| After the durable result but before acknowledgement | The message can return | Recognize the operation ID and skip the side effect |
+| After an external call with no response | Outcome is unknown | Reuse the key or reconcile before a new attempt |
+
+> Acknowledge after the durable result, and make the result safe to encounter again.
+
+---
+
+## 9. Kafka as a Retained Distributed Log
+
+### 9.1 The mental model
+
+Think of a Kafka partition as an append-oriented history.
+
+- Producers add records to the end.
+- Consumers read records and track their own positions.
+- Reading a record does not immediately delete it.
+- Retention determines how much history remains available.
+- Multiple consumer groups can read the same history independently.
+
+### 9.2 Kafka vs a traditional work queue
+
+| Dimension | Traditional work queue | Kafka retained topic |
+|---|---|---|
+| Main abstraction | Pending tasks | Partitioned record history |
+| After successful consumption | Task is usually removed or marked complete | Record remains according to retention |
+| Independent applications | Usually need separate routing or subscriptions | Each group tracks its own progress |
+| Replay | Not usually the main design goal | Consumers can reread retained records |
+| Typical fit | Background jobs with one owner | High-volume event streams and multiple independent readers |
+
+### 9.3 Example: Viewing events
+
+A streaming platform writes `VideoWatched` events to Kafka.
+
+- A real-time recommendations group reads new events quickly.
+- An analytics group reads the same stream independently.
+- A new model can replay retained events without asking the producer to regenerate them.
+
+One group moving ahead does not move another group's offset.
+
+### 9.4 When Kafka is worth the operational cost
+
+Consider Kafka when the design needs:
+
+- Partitioned throughput.
+- Retained history.
+- Replay or backfills.
+- Independent consumer groups.
+- Ordering within a defined entity boundary.
+
+A simple email job queue does not automatically benefit from managing partitions, retention, replicas, offsets, and rebalances.
+
+---
+
+## 10. Kafka Topics, Partitions, Keys, and Ordering
+
+### 10.1 Topic
+
+A **topic** is a named stream of related records.
+
+Examples:
+
+- `order-events`
+- `ride-events`
+- `viewing-events`
+- `user-activity`
+
+A topic is not necessarily one ordered sequence. It is split into partitions.
+
+### 10.2 Partition
+
+A **partition** is an ordered shard of a topic.
+
+Suppose `order-events` has three partitions:
+
+- Partition 0: offsets `0`, `1`, `2`, ...
+- Partition 1: offsets `0`, `1`, `2`, ...
+- Partition 2: offsets `0`, `1`, `2`, ...
+
+Offset `2` in Partition 0 is not the same record as offset `2` in Partition 1.
+
+Partitions allow different records to be written and consumed in parallel.
+
+### 10.3 Message key
+
+A key represents the entity whose records should stay together.
+
+| Ordering requirement | Candidate key |
+|---|---|
+| Events for one order must stay together | `orderId` |
+| Events for one ride must stay together | `rideId` |
+| Activity for one user must stay together | `userId` |
+| Updates for one account must stay together | `accountId` |
+
+With a consistent keyed partitioning rule and an unchanged partition layout, the same key maps to the same partition.
+
+Conceptually, think `partition = hash(key) mapped to the partition count`. This is a mental model, not an exact formula for every Kafka client or partitioner.
+
+### 10.4 What ordering Kafka gives you
+
+If these records are appended to the same partition:
+
+1. `OrderCreated(order-42)`
+2. `PaymentAuthorized(order-42)`
+3. `OrderShipped(order-42)`
+
+They have an order in that partition's log.
+
+Kafka does not provide one total order across all partitions. It also cannot repair events published in the wrong business order, or prevent your application from finishing asynchronous handlers out of order.
+
+State the requirement precisely: **ordered per order**, not simply **ordered**.
+
+### 10.5 Hot keys and skew
+
+A hot key sends a disproportionate share of traffic to one partition.
+
+For example, keying by `country` can concentrate traffic in one partition if most users are in one country. Keying by `userId` may spread work better if the business only requires per-user order.
+
+But if one account genuinely requires strict ordering and dominates traffic, splitting its key changes the ordering contract. Do not salt the key blindly.
+
+### 10.6 Choosing partition count
+
+Consider:
+
+- Expected and peak throughput.
+- Message size and processing cost.
+- Required active consumers per group.
+- Key distribution and hot entities.
+- Broker and downstream capacity.
+- Growth headroom and the overhead of more partitions.
+
+Adding partitions later can change key-to-partition mapping. Old records stay where they were written, while new records for the same key may go elsewhere. Plan the migration if strict per-key order must survive the change.
+
+---
+
+## 11. Kafka Producers, Replication, and Durability
+
+### 11.1 Producer path
+
+1. Build a record with a topic, value, and optional key.
+2. Determine the target partition.
+3. Group records into batches.
+4. Compress batches when configured.
+5. Send the batch to the partition leader.
+6. Handle acknowledgements, transient retries, and final failures.
+
+### 11.2 Batching and compression
+
+Sending each event in its own network request adds overhead.
+
+Batching lets the producer send multiple records together. Compression can reduce network and storage usage, especially when records share repeated structure.
+
+The Spotify-style example from the handout is batching `SongPlayed` analytics events instead of sending each one individually.
+
+Trade-off:
+
+- Larger batches can improve throughput.
+- Waiting to fill a batch can add latency.
+- Compression uses CPU.
+- The right settings depend on workload and latency goals.
+
+### 11.3 Leader and followers
+
+Each partition has a leader and may have follower replicas.
+
+- The leader accepts writes for the partition.
+- Followers replicate the leader's log.
+- If the leader fails, an eligible follower can take over.
+- Clients refresh metadata and send requests to the new leader.
+
+Replication protects against broker failure. It does not make every configuration equally durable.
+
+### 11.4 Durability depends on configuration
+
+Ask:
+
+- How many replicas exist?
+- Which replicas must acknowledge a write?
+- How many replicas are caught up enough to satisfy the write policy?
+- What happens when too few replicas are healthy?
+- What happens if the producer times out after the write succeeded?
+
+Stronger acknowledgement policies can protect accepted records but may increase latency or cause writes to fail when too few replicas are available.
+
+Do not assume a successful send means every replica has independently flushed the record to physical disk.
+
+### 11.5 Producer retries and duplicate scope
+
+If the leader writes a record but the response is lost, the producer may retry.
+
+Kafka producer idempotence can protect against certain duplicate appends from producer retries. It does not deduplicate two application requests for the same order, and it does not prevent a consumer from charging a card twice.
+
+Separate these concerns:
+
+- Duplicate appends to Kafka.
+- Duplicate processing attempts by a consumer.
+- Duplicate business effects in an external system.
+
+---
+
+## 12. Kafka Consumers, Offsets, and Commits
+
+### 12.1 Offset as a bookmark
+
+An **offset** identifies a position within one partition.
+
+A consumer reads records, processes them, and commits a checkpoint for its group. A committed offset normally identifies the **next position to read**, not the last record processed.
+
+Example:
+
+- The consumer successfully processes offsets `40`, `41`, and `42`.
+- It commits `43`.
+- On restart, the group can resume from position `43`.
+
+### 12.2 Reading is not processing
+
+A consumer can fetch a batch before finishing its business work.
+
+Distinguish:
+
+- **Fetched position:** How far the consumer has read from Kafka.
+- **Processed position:** How far business processing has safely finished.
+- **Committed position:** The saved restart checkpoint.
+
+These positions can differ. The distinction matters when consumers process records asynchronously or commit in batches.
+
+### 12.3 Commit before processing
+
+1. Read record at offset `42`.
+2. Commit `43`.
+3. Crash before applying the business change.
+4. Restart from `43`.
+
+Result: offset `42` can be skipped by that group even though its business work never finished.
+
+### 12.4 Commit after processing
+
+1. Read record at offset `42`.
+2. Apply and durably save the business change.
+3. Crash before committing `43`.
+4. Restart from the earlier checkpoint.
+5. Read offset `42` again.
+
+Result: work can be replayed. An idempotent consumer prevents a second business effect.
+
+### 12.5 Do not commit past unfinished work
+
+Suppose offsets `42`, `43`, and `44` are processed concurrently.
+
+- `43` and `44` finish.
+- `42` is still running.
+- Committing `45` now would skip `42` after a crash.
+
+Only advance the checkpoint through the highest **contiguous** range of successfully handled records, unless you have another durable mechanism for tracking unfinished work.
+
+### 12.6 Automatic vs manual commits
+
+- **Automatic commits** reduce application code, but you must understand how committed positions relate to actual processing.
+- **Manual commits** let the application select a checkpoint after the durable business result.
+- Manual commits are not exactly-once by themselves. A crash between saving the result and committing can still cause replay.
+
+### 12.7 Kafka transactions and external systems
+
+Kafka transactions can coordinate consumed offsets and produced records for a Kafka-to-Kafka workflow when the producer, consumers, and visibility settings are designed accordingly.
+
+That transaction does not automatically include an external database, an email provider, or a payment API. For those effects, design the external idempotency or transaction boundary explicitly.
+
+---
+
+## 13. Consumer Groups, Parallelism, and Rebalancing
+
+### 13.1 Consumer group
+
+A consumer group represents one logical application reading a topic.
+
+- **Within one group:** Members divide the partitions.
+- **Across different groups:** Each group reads the topic independently.
+- **Within a group:** A partition is assigned to at most one member at a time in the standard group model.
+
+One member can own multiple partitions.
+
+### 13.2 Example: Six partitions
+
+`order-events` has six partitions.
+
+The billing group has three consumers:
+
+- Billing A owns P0 and P1.
+- Billing B owns P2 and P3.
+- Billing C owns P4 and P5.
+
+The analytics group has two consumers:
+
+- Analytics A owns P0, P1, and P2.
+- Analytics B owns P3, P4, and P5.
+
+Billing and analytics each read the stream. They do not steal partitions or offsets from one another.
+
+### 13.3 Partition count limits active members
+
+For one topic with ten partitions:
+
+| Group members | Maximum active members for that topic | Result |
+|---:|---:|---|
+| 5 | 5 | Each member can own multiple partitions |
+| 10 | 10 | Each member can own one partition |
+| 15 | 10 | Five members have no partition from this topic |
+
+Adding an eleventh member does not split a busy partition between two members of the same group.
+
+### 13.4 Rebalancing
+
+A rebalance redistributes partition ownership when group membership or assignment changes.
+
+Common triggers:
+
+- A new consumer joins.
+- A consumer shuts down.
+- A consumer crashes or is considered unavailable.
+- The group's subscribed partition set changes.
+
+During the transition, processing for affected partitions can pause or move. The new owner resumes from committed progress, so unfinished or uncommitted work can be seen again.
+
+### 13.5 Rebalance example
+
+Start with ten partitions and five consumers, approximately two partitions per consumer.
+
+1. Consumer C fails.
+2. Its partitions are reassigned to remaining members.
+3. The new owners resume from the group's checkpoints.
+4. If C applied a result without committing, that result may be encountered again.
+5. Duplicate-safe processing protects the business state.
+
+### 13.6 Operational lessons
+
+- Frequent rebalances can reduce useful processing time.
+- Even assignment by partition count does not guarantee even workload.
+- One hot partition can dominate a member's processing time.
+- Adding consumers helps only when assignments can change usefully and downstream capacity exists.
+- Assignment does not by itself make in-flight external calls safe during ownership changes.
+
+---
+
+## 14. Retention and Replay
+
+### 14.1 Retention is independent of reads
+
+Kafka records are not deleted simply because a consumer group read them.
+
+Retention policy determines what history is available. If a group stays offline beyond the retained window, it cannot assume all missed records are still present.
+
+### 14.2 Why replay matters
+
+Replay is useful for:
+
+- Building a new analytics model from existing history.
+- Rebuilding a search index.
+- Recomputing aggregates after a logic bug.
+- Catching up after a consumer outage.
+- Testing a new consumer against retained events.
+
+A new consumer group can read available history without changing an existing group's checkpoint.
+
+### 14.3 Replay is not always safe
+
+Rebuilding a derived search index is different from replaying a payment consumer.
+
+- Recomputing a projection may be intentional.
+- Sending the same email again may be undesirable.
+- Charging the same order again is unacceptable.
+
+Use a separate replay group or environment where appropriate. Suppress irreversible effects, or ensure deduplication still covers the replay window.
+
+### 14.4 Retention costs and design questions
+
+- How long must a critical subscriber be able to catch up?
+- How far back do backfills need to go?
+- How much disk does the retained history require?
+- How does replication affect that footprint?
+- Does the data have deletion or governance requirements?
+- Does the deduplication window cover the history you intend to replay?
+
+The handout does not prescribe a universal retention period. Choose it from the outage, replay, storage, and governance requirements.
+
+---
+
+## 15. End-to-End Kafka Walkthrough
+
+### 15.1 Normal flow: Order events
+
+Assume `order-events` has four partitions and the producer uses `orderId` as the key.
+
+1. The order service durably accepts `order-42`.
+2. The producer creates `OrderCreated` with key `order-42`.
+3. The partitioner maps the key to Partition 2 in this example.
+4. The producer sends the record in a batch to Partition 2's leader.
+5. The leader appends it at offset `105`.
+6. Followers replicate it according to the configured durability policy.
+7. A billing-group member assigned to Partition 2 reads offset `105`.
+8. Billing applies the payment workflow using a stable operation ID.
+9. Billing saves the outcome and commits position `106`.
+10. An analytics-group member reads the same record independently.
+11. The record remains available until the applicable retention policy removes it.
+
+### 15.2 Failure: Billing crashes before committing
+
+1. Billing has already recorded a successful charge.
+2. It crashes before committing position `106`.
+3. Partition 2 moves to another billing member.
+4. The new member reads offset `105` again.
+5. It recognizes the existing payment operation and does not charge again.
+6. It commits position `106`.
+
+The record was read twice. The business effect happened once.
+
+### 15.3 Failure: Partition leader goes down
+
+1. The producer cannot reach the current leader.
+2. An eligible replica can become the new leader.
+3. The producer refreshes its metadata.
+4. It retries according to policy.
+5. Monitoring checks whether the partition is available and adequately replicated.
+
+Do not confuse **broker failover** with **consumer rebalancing**. Failover changes which broker leads the partition. Rebalancing changes which consumer owns it within a group.
+
+### 15.4 Failure: Analytics falls behind
+
+Billing can remain healthy while analytics accumulates lag.
+
+Check analytics processing rate, downstream latency, and lag by partition. Do not add billing consumers to fix analytics lag; they belong to a different group.
+
+---
+
+## 16. Monitoring and Troubleshooting
+
+### 16.1 Consumer lag
+
+A common measure of Kafka consumer lag is:
+
+`lag = log end offset - committed consumer-group offset`
+
+Example:
+
+- Log end offset: `10,500`.
+- Group's committed offset: `10,200`.
+- Lag: `300` offset positions.
+
+Lag is a progress signal, not a direct measure of time. Offset gaps and batched commits can also make it differ from the exact number of unfinished business operations.
+
+### 16.2 Diagnose the shape of lag
+
+| Observation | Likely direction to investigate |
+|---|---|
+| Lag rises across most partitions | Shared capacity issue, downstream slowdown, or arrival-rate spike |
+| One partition falls far behind | Hot key, expensive records, or a stuck handler |
+| Lag spikes during deployments | Rebalances or slow consumer startup |
+| Lag grows while consumers look idle | Polling, assignment, connectivity, or stalled processing |
+| Lag looks low but users wait too long | Early commits, downstream work not represented by offsets, or slow completion |
+| Lag falls but oldest-event age remains high | A small number of old or expensive records may still be stuck |
+
+### 16.3 Monitoring by layer
+
+**Producer**
+
+- Send rate and latency.
+- Retry rate and final send failures.
+- Batch size and compression behavior.
+- Time from business acceptance to successful publication.
+
+**Broker and queue**
+
+- Pending depth and oldest-message age.
+- Storage usage and expiry.
+- Partition availability and leader changes.
+- Replica health and under-replicated partitions.
+
+**Consumer**
+
+- Processing and completion rate.
+- Processing latency and dependency failures.
+- Duplicate detections and retry counts.
+- Offset commit failures and rebalance frequency.
+- Lag by group and partition.
+
+**Business**
+
+- Time from order acceptance to payment completion.
+- Time from upload acceptance to a ready asset.
+- Notification delay.
+- Duplicate charges, missing reservations, and unresolved failures.
+
+### 16.4 Failure playbook
+
+| Failure | First response |
+|---|---|
+| Producer cannot reach broker | Retry within policy; expose final failure or keep work in a durable outbox |
+| Consumer crashes before processing | Leave work unacknowledged or uncommitted for another attempt |
+| Consumer crashes after a side effect | Expect replay; recognize the existing operation |
+| Subscriber is offline | Check whether retained history covers the outage |
+| One partition is hot | Inspect key distribution and per-record cost before adding consumers |
+| Database is saturated | Limit concurrency or fix the database bottleneck |
+| Retries flood the system | Back off, cap retries, and isolate repeated failures |
+| Storage approaches capacity | Apply backpressure and protect critical accepted work |
+
+### 16.5 Capacity and cost trade-offs
+
+- Queues reduce the need to provision for every instantaneous spike, but storage and catch-up capacity still cost money.
+- Topics add total processing work as more subscribers are introduced.
+- Kafka retention consumes disk; replication increases the storage footprint.
+- More partitions improve potential parallelism but add operational overhead.
+- Larger batches improve efficiency at the cost of waiting time.
+- Stronger durability and coordination can trade throughput or availability for correctness.
+- Exact sizing requires real traffic, message size, processing time, key distribution, and retention data.
+
+---
+
+## 17. Architecture Exercises with Answers
+
+### 17.1 Exercise: Video-processing acceptance
+
+**Problem:** Transcoding, thumbnails, metadata extraction, scanning, and CDN distribution take several minutes. Design the upload workflow.
+
+**Answer:**
+
+1. Store the original video and durably record the accepted workflow.
+2. Return `videoId` with `PROCESSING`.
+3. Publish `VideoUploaded` or enqueue the required tasks through a durable publishing path.
+4. Run independent steps such as thumbnail generation and metadata extraction in parallel.
+5. Enforce real dependencies, such as scanning before public distribution if required.
+6. Use stable task IDs, such as `video-42:thumbnail:small`, so retries do not create conflicting outputs.
+7. Track each required result and mark the video `READY` only when the required conditions are met.
+8. Alert on the age of pending uploads, not only on queue depth.
+
+**Key lesson:** Fast acceptance and safe publication are different milestones.
+
+### 17.2 Exercise: Duplicate payment after a lost acknowledgement
+
+**Problem:** A worker charges the customer, but the message is delivered again.
+
+**Answer:**
+
+1. Identify the charge with a stable payment operation ID.
+2. Reuse that ID with the payment provider where supported.
+3. Store the confirmed payment result durably.
+4. Acknowledge the task only after the durable result exists.
+5. On redelivery, return or recognize the existing result.
+6. If the provider outcome is unknown, reconcile it before creating another charge.
+
+**Key lesson:** A queue can recover the message, but it cannot decide whether an external charge already happened.
+
+### 17.3 Exercise: Kafka lag during a sale
+
+**Problem:** A topic has ten partitions and ten active consumers. Lag keeps rising.
+
+**Answer:**
+
+1. Do not expect an eleventh consumer to increase active partition-level parallelism.
+2. Compare lag and oldest-event age per partition.
+3. Compare producer arrival rate with successful consumer completion rate.
+4. Check for hot keys, slow handlers, retry loops, and downstream rate limits.
+5. If one partition is hot, review key distribution and ordering requirements.
+6. If every partition is busy and downstream capacity is available, consider future partition expansion with an ordering migration plan.
+
+**Key lesson:** Scaling consumers is not the same as scaling the bottleneck.
+
+### 17.4 Exercise: Subscriber offline for six hours
+
+**Problem:** Billing and analytics both consume `RideCompleted`. Analytics goes offline for six hours.
+
+**Answer:**
+
+- Billing should continue independently.
+- Check whether analytics' retained history covers the outage.
+- If it does, resume from the analytics group's checkpoint.
+- Verify that catch-up throughput exceeds new arrivals.
+- If history has expired, use a supported backfill source or explicitly record the data gap.
+- Do not reset billing offsets to recover analytics.
+
+**Key lesson:** A topic has one stream, but each subscription has its own progress and recovery policy.
+
+### 17.5 Exercise: Inventory reservation
+
+**Problem:** Two attempts process the same reservation message at nearly the same time.
+
+**Answer:**
+
+- Give the reservation a stable operation ID.
+- Enforce uniqueness in the database, not just in application memory.
+- Save the operation result and inventory update in one transaction where possible.
+- Acknowledge only after the transaction commits.
+- Treat a duplicate as the existing reservation, not as another decrement.
+
+**Key lesson:** A unique ID is useful only when the business operation actually enforces it.
+
+---
+
+## 18. Interview Questions and Common Mistakes
+
+### 18.1 Interview questions with short answers
+
+**Why use a message queue?**  
+To separate acceptance from completion, absorb temporary load imbalance, and recover accepted work after transient downstream failures.
+
+**What is load leveling?**  
+Buffering a burst so workers process it at a sustainable rate rather than receiving the full instantaneous peak.
+
+**What is the difference between a queue and a topic?**  
+A queue divides tasks among competing workers. A topic lets independent subscribers react to the same event.
+
+**Why does at-least-once delivery create duplicates?**  
+A timeout or crash can hide a successful result, so the system retries to avoid losing work.
+
+**What makes a consumer idempotent?**  
+Repeating the same logical operation leaves the business result unchanged. The protection must cover the actual side effect.
+
+**Why is exactly-once difficult across systems?**  
+A broker, database, and external API can fail independently, and they may not share an atomic commit boundary.
+
+**Why partition a Kafka topic?**  
+To spread work across brokers and consumers while preserving an ordered log within each partition.
+
+**Does Kafka guarantee global ordering?**  
+No. Ordering is within a partition, not across the whole topic.
+
+**What does a consumer group do?**  
+It divides partitions among members of one logical application and tracks that application's progress independently of other groups.
+
+**What is an offset commit?**  
+A saved checkpoint for where the group should resume reading a partition.
+
+**Why are five consumers idle with ten partitions and fifteen group members?**  
+Each partition can be assigned to only one member of that group at a time.
+
+**What is a rebalance?**  
+A redistribution of partition ownership when the group or its assignment changes.
+
+**What does rising lag tell you?**  
+Committed progress is falling behind the log end. Check processing, commit behavior, partition skew, and downstream capacity to find the cause.
+
+**Can offsets guarantee exactly-once processing?**  
+No. They track progress. Commit timing and the durability and idempotency of business effects determine recovery behavior.
+
+### 18.2 Myth vs reality
+
+| Myth | Reality |
+|---|---|
+| A queue makes background work instant | It can make acceptance faster; completion still takes time |
+| A queue can absorb unlimited traffic | Sustained overload eventually exhausts delay or storage budgets |
+| One worker per task means no duplicates | The task can be redelivered after a failure |
+| A published event proves every reaction finished | Subscribers have independent progress and failures |
+| A unique message ID prevents duplicates by itself | The consumer must enforce it around the business effect |
+| Kafka deletes a record after one consumer reads it | Retention controls how long the record remains |
+| More consumers always increase throughput | Partitions and downstream capacity can cap throughput |
+| Kafka ordering fixes out-of-order business events | Kafka preserves append order within a partition |
+| Broker uptime means the workflow is healthy | Users can still experience long delays or failed outcomes |
+
+---
+
+## 19. Design Worksheets and Quick Revision
+
+### 19.1 Queue worksheet
+
+- **Business task:** What work is being assigned?
+- **Acceptance:** What durable record proves the system accepted it?
+- **Completion:** What outcome proves it finished?
+- **Ownership:** Which worker pool handles it?
+- **Retry:** Which failures are retryable, and what happens after repeated failure?
+- **Idempotency:** What stable ID protects the side effect?
+- **Delay budget:** How old can pending work get before users are affected?
+- **Backpressure:** What happens when workers or storage cannot keep up?
+
+### 19.2 Topic worksheet
+
+- **Event:** What fact is being announced?
+- **Subscribers:** Which services react independently?
+- **Durability:** Which subscribers must catch up after an outage?
+- **Failure isolation:** Can one subscriber retry without blocking others?
+- **Compatibility:** Which schema changes can old consumers tolerate?
+- **Monitoring:** How will each subscriber's backlog and failures be measured?
+
+### 19.3 Kafka worksheet
+
+- **Topic:** What stable event category does it represent?
+- **Ordering entity:** Is order required per user, order, ride, or account?
+- **Key:** Does it preserve that boundary without creating avoidable skew?
+- **Partitions:** What throughput and active consumer count must they support?
+- **Groups:** Which applications need independent progress?
+- **Commit point:** What must be durable before committing?
+- **Retention:** What outage and replay windows must be supported?
+- **Replay safety:** Which side effects must be suppressed or deduplicated?
+- **Durability:** What replication and acknowledgement policy is justified?
+- **Alerts:** Which lag, age, replica-health, and business metrics matter?
+
+### 19.4 Compact glossary
+
+| Term | Meaning |
+|---|---|
+| Backlog | Accepted work that has not finished |
+| Backpressure | Controlling incoming work when downstream capacity is limited |
+| Acknowledgement | Confirmation that a defined delivery or processing point was reached |
+| Idempotency | Repeating a logical operation does not repeat its business effect |
+| Partition | An ordered shard of a Kafka topic |
+| Offset | A position within a partition |
+| Consumer group | Members that divide partitions for one logical application |
+| Rebalance | Redistribution of partition ownership within a group |
+| Retention | Policy that determines what history remains available |
+| Replay | Rereading retained records |
+| Consumer lag | How far a group's checkpoint is behind the log end |
+| Hot key | A key whose traffic or processing cost disproportionately loads one partition |
+
+### 19.5 Twelve points to remember
+
+1. Asynchronous acceptance is not business completion.
+2. A queue absorbs temporary imbalance, not permanent under-capacity.
+3. Use a queue when one worker should own each task attempt.
+4. Use a topic when several services should react independently.
+5. Choose subscriber durability from the cost of missed events.
+6. At-least-once delivery requires a plan for duplicates.
+7. Protect the business side effect, not just the message ID.
+8. Kafka retains records independently of consumer reads.
+9. Partitions define ordering boundaries and cap active group members.
+10. Commit offsets only after the progress they represent is safe to resume from.
+11. Rebalances and failures can cause replay; design consumers accordingly.
+12. Monitor age, lag, retries, and business completion, not just broker uptime.
+
+### 19.6 Final mental model
+
+When designing a messaging workflow, answer these questions in order:
+
+1. **What is it?** A task for one worker or an event for several services?
+2. **When is it accepted?** What durable state proves the system owns it?
+3. **What can go wrong?** Can it be lost, delayed, duplicated, or reordered?
+4. **What must stay ordered?** Pick the smallest business entity that needs order.
+5. **How does it recover?** Define retries, deduplication, checkpoints, and replay.
+6. **How will we know it is healthy?** Measure the time from acceptance to the actual business result.
+
+> Reliable messaging is an end-to-end property. The producer, broker, consumer, business state, acknowledgement point, and monitoring policy must agree.
