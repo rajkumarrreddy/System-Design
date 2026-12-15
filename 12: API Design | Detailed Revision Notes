@@ -1,0 +1,656 @@
+# Section 12: API Design | Detailed Revision Notes
+
+A good API must be easy to call on a normal day and predictable on a bad one. These notes follow an online store from browsing products to retrying a timed-out checkout, so you can revise each concept by remembering what problem it solves.
+
+> **Source:** Based on the supplied Section 12 handout. Company examples and the Protobuf size comparison are lecture illustrations, not independently verified claims. API paths, schemas, payloads, and policy settings below are teaching examples, not production defaults.
+
+## Table of contents
+
+1. [The API design mental model](#1-the-api-design-mental-model)
+2. [REST](#2-rest)
+3. [GraphQL](#3-graphql)
+4. [gRPC and Protocol Buffers](#4-grpc-and-protocol-buffers)
+5. [Choosing REST, GraphQL, or gRPC](#5-choosing-rest-graphql-or-grpc)
+6. [Rate limiting](#6-rate-limiting)
+7. [Idempotency](#7-idempotency)
+8. [End-to-end architecture: Checkout during a sale](#8-end-to-end-architecture-checkout-during-a-sale)
+9. [Mini case studies with worked answers](#9-mini-case-studies-with-worked-answers)
+10. [Design review worksheet](#10-design-review-worksheet)
+11. [Interview questions and common mistakes](#11-interview-questions-and-common-mistakes)
+12. [Quick revision sheet](#12-quick-revision-sheet)
+
+---
+
+## 1. The API design mental model
+
+An **API contract** tells callers what they can request, what they must send, what they will receive, and what failures mean. The contract is more than the URL or message format.
+
+| Question | Concept | Online-store example |
+|---|---|---|
+| How does the caller express the request? | REST, GraphQL, or gRPC | Read a product, select dashboard fields, or subscribe to prices. |
+| How much work may the caller ask us to do? | Rate limiting | A merchant can submit a short burst of inventory updates but cannot sustain that rate indefinitely. |
+| What if the caller sends the same logical operation again? | Idempotency | Retrying checkout must not create another charge. |
+| How do we know the design is working? | Observability | Watch rejected requests, resolver fan-out, uneven RPC load, and duplicate-key hits. |
+
+Think of the architecture in layers:
+
+1. **Client boundary:** Browser, mobile app, third-party integration, or internal service.
+2. **Interface:** REST resource paths, GraphQL schema and resolvers, or gRPC service methods.
+3. **Traffic protection:** Decide whether to admit the request based on caller, quota, and cost.
+4. **Business operation:** Read or change data, sometimes calling downstream services.
+5. **Retry protection:** For duplicate-sensitive writes, recognize and coordinate repeated attempts.
+6. **Observability:** Measure cost, latency, failures, rejections, and retries across the path.
+
+**Do not start with “Which API style is best?”** Start with the boundary. A browser reading a public catalog, a mobile screen assembling related data, and an internal service consuming a continuous price feed have different needs.
+
+---
+
+## 2. REST
+
+### 2.1 The core idea: Model resources, not function names
+
+A **resource** is an identifiable thing the API exposes: a user, product, order, review, inventory item, or collection of those things.
+
+- The **path** identifies the resource.
+- The **HTTP method** expresses what the caller wants to do.
+- The **request and response** carry a representation of the resource or operation outcome.
+
+| Method | Example | Meaning |
+|---|---|---|
+| `GET` | `/products` | Read the product collection. |
+| `GET` | `/products/42` | Read product 42. |
+| `POST` | `/orders` | Submit data to create an order. |
+| `PUT` | `/users/7` | Replace or update the full representation of user 7 in the lecture's model. |
+| `DELETE` | `/reviews/91` | Remove review 91. |
+
+The benefit is **predictability**. Once a developer understands `GET /products/42`, they can infer what `GET /orders/42` probably means.
+
+**Action-style endpoint review:**
+
+| Action-style design | Resource-oriented alternative | Why |
+|---|---|---|
+| `GET /getUserData?id=7` | `GET /users/7` | `GET` already expresses reading. |
+| `POST /updateUserProfile` | `PUT /users/7` for a full update | The method and path identify the operation and target. |
+| `POST /send-email` | `POST /emails` if email submissions are resources | The request creates an email submission rather than inventing a custom naming pattern. |
+| `/calculate-shipping-cost` | `POST /shipping-quotes` to create a quote; `GET /shipping-quotes/123` to read one | Creating a quote and retrieving a quote are different operations. |
+
+Do not force every domain action into a noun. Start with resources and use a custom action only when the resource model would make the contract less clear.
+
+### 2.2 Statelessness: Why any server can handle the next request
+
+A stateless request carries the information the server needs to process it. It does not depend on **one API instance remembering a previous call**.
+
+**Dry run:**
+
+1. The client sends `GET /orders/42` with its credentials.
+2. The load balancer routes it to **Server A**.
+3. Server A authenticates the caller and reads the order from shared storage.
+4. The next request goes to **Server B**.
+5. Server B can authenticate the request and read the same order without asking Server A what happened earlier.
+
+**What statelessness does not mean:** The system can still store orders, users, permissions, and other durable data. Statelessness is about avoiding hidden conversational state tied to one API server, not eliminating databases.
+
+**Why architects care:** If an instance restarts or the load balancer routes around it, the next request can still be handled. That makes horizontal scaling easier.
+
+### 2.3 Versioning: Change the contract without breaking everyone at once
+
+Suppose version 1 returns `created_at`, and you want to rename it to `createdAt`. A client reading `created_at` could break if you change the existing contract silently.
+
+Two strategies from the handout:
+
+- **URL versioning:** `GET /v1/orders/42` and `GET /v2/orders/42`.
+- **Headerhas a large catalog. A client wants the second page of active electronics, newest first. Returning the entire catalog and asking the client to do the work wastes network bandwidth, server serialization, and client memory.
+
+```http
+GET /v1/products?category=electronics&status=active&sort=created_at:desc&page=2&limit=20
+```
+
+The API should document:
+
+1. **Filtering:** Which fields can narrow the result? Here, `category` and `status`.
+2. **Sorting:** Which fields and directions are supported? Here, `created_at:desc`. If several products share a timestamp, define a stable tie-breaker, such as product ID.
+3. **Pagination:** What does `page=2&limit=20` mean? With one-based page numbering, it requests the second group of up to 20 results. An offset-based contract could express the same position as `offset=20&limit=20`.
+4. **Navigation:** How does the client continue? Return next and previous links or equivalent metadata. Include a total count if your contract provides one.
+
+**Subtle point:** Stable sorting makes the order predictable for a given dataset. It does not freeze the catalog. If new products arrive between page requests, offset-based pages can shift.
+
+### 2.5 Errors: Tell the client what to do next
+
+| Status | Example | What the client should infer |
+|---|---|---|
+| `400 Bad Request` | `limit=500` exceeds the documented maximum. | Correct the input before trying again. |
+| `401 Unauthorized` | Credentials are missing or invalid. | Authenticate or refresh credentials as appropriate. |
+| `404 Not Found` | The requested product does not exist. | Check the ID; do not assume immediate retries will help. |
+| `429 Too Many Requests` | The caller exhausted its quota. | Slow down and follow the API's retry guidance. |
+| `500 Internal Server Error` | The server encountered an unexpected failure. | Do not blindly retry a duplicate-sensitive write. Follow the documented retry policy. |
+
+Example of an actionable error body:
+
+```json
+{
+  "code": "INVALID_LIMIT",
+  "field": "limit",
+  "message": "limit must be between 1 and 100"
+}
+```
+
+The status code gives the broad outcome. The body identifies the problem. Returning `200` for everything makes clients inspect every body just to distinguish success from failure.
+
+### 2.6 Consistency, documentation, nesting, and caching
+
+- **Consistency:** Use the same names, error shapes, and pagination conventions across endpoints. If orders use `created_at`, do not call the same concept `creation_date` in products without a reason.
+- **Documentation:** Use interactive documentation such as Swagger UI where practical. Show valid calls, invalid calls, pagination, version selection, and what happens when limits are reached.
+- **Shallow nesting:** `GET /users/7/orders` expresses a useful relationship. If an order ID already identifies an order, `GET /orders/42/items` is usually easier to use than `/users/7/orders/42/items`. A shorter URL does not remove the need for authorization.
+- **HTTP caching:** A stable, cacheable `GET /products/42` is a natural fit for HTTP caching. A private `GET /orders/42` is not automatically suitable for a shared cache. The method alone does not determine who may reuse the response.
+
+**When REST fits:** Public or partner APIs, stable CRUD-style access, predictable resource reads, and straightforward file uploads.
+
+**What can go wrong:** Breaking changes without migration, unbounded collections, inconsistent errors, or a proliferation of custom endpoints for every screen.
+
+**Lecture examples:** Shopify illustrates resource-oriented APIs, Stripe illustrates version compatibility, GitHub illustrates pagination navigation, and Twilio illustrates actionable errors. Remember the design principles rather than treating these examples as current product specifications.
+
+---
+
+## 3. GraphQL
+
+### 3.1 The problem: Different screens need different data
+
+Suppose a mobile dashboard needs a user's **name, profile picture, and recent order totals**.
+
+- **Overfetching:** `GET /users/7` returns name and picture plus address, preferences, and other fields the screen does not use.
+- **Underfetching:** `GET /users/7` does not return orders, so the client must make another request to complete the screen.
+
+These problems can happen together. The client can receive too much data in one response and still need another response for missing related data.
+
+GraphQL lets the client request the fields and relationships it needs, typically through one endpoint such as `/graphql`.
+
+### 3.2 Schema, query, resolvers, and response
+
+**Schema:** Defines the types, fields, and relationships clients can query. This simplified example exposes a user and a bounded list of recent orders:
+
+```graphql
+type Query {
+  user(id: ID!): User
+}
+
+type User {
+  name: String!
+  profilePicture: String
+  recentOrders(limit: Int!): [Order!]!
+}
+
+type Order {
+  id: ID!
+  totalInMinorUnits: Int!
+  currency: String!
+}
+```
+
+**Client query:** Selects fields from that schema.
+
+```graphql
+query MobileDashboard {
+  user(id: "7") {
+    name
+    profilePicture
+    recentOrders(limit: 2) {
+      id
+      totalInMinorUnits
+      currency
+    }
+  }
+}
+```
+
+**Execution dry run:**
+
+1. The server checks that `user`, `profilePicture`, and the selected order fields exist in the schema.
+2. The `Query.user` resolver obtains user 7 from the user data source.
+3. The server obtains the selected name and picture fields from that user object.
+4. The `User.recentOrders` resolver obtains the user's recent orders from a database or service.
+5. GraphQL combines the selected values into the response. Unrequested fields such as the shipping address are not included.
+
+A desktop client can ask for a different selection without requiring a new endpoint for every screen. The schema defines what can be requested; **authorization still determines what this caller may access**.
+
+### 3.3 N+1: One client request can cause many backend queries
+
+Suppose a query asks for **10 users and the recent orders for each user**.
+
+| Step | Naive execution | Backend calls |
+|---|---|---:|
+| Load users | Fetch 10 users in one query. | 1 |
+| Resolve orders | Run a separate order query for each user ID. | 10 |
+| Total | One client request triggers repeated backend work. | 11 |
+
+**Batching with DataLoader:**
+
+1. Load the 10 users.
+2. Collect their IDs instead of immediately querying orders for each user.
+3. Load orders for those IDs together.
+4. Group the results by user ID and give each resolver the correct orders.
+
+This can reduce the example to **two coordinated data accesses**: one for users and one for orders. The batched lookup must still preserve the original behavior. If each user requested their two most recent orders, a global `LIMIT 2` across all users would be incorrect.
+
+**Remember the two boundaries:**
+
+- **Underfetching:** The **client** needs extra calls to the API.
+- **N+1:** The **API** makes repeated calls to its backend.
+
+GraphQL can fix the first while introducing the second if resolvers are written naively.
+
+### 3.4 Schema evolution, caching, uploads, and expensive queries
+
+**Schema evolution:** Add `loyaltyPoints` to `User`. Existing clients keep sending their original queries; new clients can request the field. Removing `name`, changing its type, or changing what it means can still break clients. One endpoint does not eliminate compatibility work.
+
+**Caching:** Two requests to `/graphql` may ask for different fields, use different variables, or run under different permissions. Caching by endpoint URL alone could return the wrong response. If caching a full response, account for the query, variables, and relevant caller context. You can also optimize or cache data access behind resolvers rather than caching the entire response.
+
+**File uploads:** Keep structured dashboard reads in GraphQL and use a separate REST upload endpoint for profile photos if that makes the binary upload contract simpler. A hybrid is appropriate when the operations have different needs.
+
+**Query cost:** A valid query can traverse `users → orders → items → reviews`. Depth matters, but so does the number of items at each level. A shallow query asking for thousands of objects can be expensive too.
+
+Practical controls:
+
+- Cap collection sizes so one field cannot return an unbounded list.
+- Analyze depth or estimated query cost before expensive execution.
+- Apply rate limits that account for cost when queries vary widely in workload.
+- Track resolver latency and downstream calls to see which fields drive cost.
+- Batch repeated data access. Batching reduces round trips to the backend; it does not make an enormous result set cheap.
+
+**When GraphQL fits:** Several clients need materially different data shapes, or relationship-heavy screens suffer from meaningful round-trip or payload overhead.
+
+**When REST is simpler:** Clients mostly request the same fields, HTTP caching is a priority, or the operation is a simple upload or stable integration.
+
+**Lecture examples:** GitHub illustrates traversing users, repositories, issues, and comments. Shopify illustrates additive schema evolution. Netflix illustrates using different API styles for different boundaries. These are course examples, not claims about their current architecture.
+
+---
+
+## 4. gRPC and Protocol Buffers
+
+### 4.1 The core idea: Call a typed service method
+
+REST usually presents resources. gRPC presents **service methods** with defined request and response types.
+
+Imagine the Order Service needs a price from the Pricing Service. Instead of manually assembling a JSON payload, it calls a method on a generated client using a typed request.
+
+```proto
+syntax = "proto3";
+
+service PricingService {
+  rpc GetPrice(PriceRequest) returns (PriceUpdate);
+  rpc WatchPrices(PriceRequest) returns (stream PriceUpdate);
+}
+
+message PriceRequest {
+  string product_id = 1;
+}
+
+message PriceUpdate {
+  string product_id = 1;
+  int64 price_in_minor_units = 2;
+  string currency = 3;
+}
+```
+
+**Call flow:**
+
+1. The team defines methods and message fields in a `.proto` file.
+2. Tooling generates client stubs and server-side types for the chosen languages.
+3. The Java caller builds a `PriceRequest` and calls the generated stub.
+4. The request is serialized to Protobuf binary data and sent to the server.
+5. The server decodes the request, runs the method, and sends a typed response.
+
+**Compile-time benefit:** Passing an integer directly to a generated Java setter that expects a string is a type error. Passing a string for a nonexistent product is still a runtime business error. Generated types reduce contract mistakes; they do not replace validation.
+
+### 4.2 Protobuf vs JSON
+
+| Dimension | JSON | Protocol Buffers |
+|---|---|---|
+| Representation | Human-readable text | Compact binary encoding |
+| Inspection | Easy to read in ordinary HTTP tools | Usually needs protocol-aware tools |
+| Contract | Can be documented and validated separately | Message types are defined in the `.proto` contract used for code generation |
+| Performance motivation | Simplicity and interoperability | Reduce serialization and transfer overhead where it matters |
+
+The lecture gives **3 to 10 times smaller than JSON** as an illustration for Protobuf messages. Do not quote it as a guaranteed benchmark. Payload structure, implementation, and encoding affect the result. If your service spends most of its time waiting on a database, changing serialization may not fix the main bottleneck.
+
+### 4.3 Four interaction patterns
+
+| Pattern | Message flow | Example |
+|---|---|---|
+| **Unary** | One request, one response | `GetPrice`: ask for one current price. |
+| **Server streaming** | One request, many server messages | `WatchPrices`: subscribe once and receive updates. |
+| **Client streaming** | Many client messages, one server response | Send a series of inventory readings and receive one summary. |
+| **Bidirectional streaming** | Both sides send multiple messages on one ongoing call | Change subscriptions while the server continues sending updates. |
+
+**How to choose:** Ask who needs to keep sending messages after the interaction begins. If only the server sends updates, server streaming is enough. If both sides need to send ongoing messages independently, consider bidirectional streaming.
+
+### 4.4 Operational trade-offs
+
+- **Debugging:** Binary messages are harder to inspect than JSON with ordinary tools. Use gRPC-aware tooling such as `grpcurl` and record useful RPC method names, status, and latency in telemetry.
+- **Browser compatibility:** Direct browser use is less straightforward than ordinary REST. gRPC-Web is an additional option, but REST or GraphQL may be simpler at the browser boundary.
+- **HTTP/2 and load balancing:** A long-lived connection can carry many RPCs. Imagine one connection carries hundreds of calls while another carries only a few. A balancer that distributes connections evenly has not necessarily distributed work evenly.
+- **Streaming recovery:** A long-running stream can disconnect. Decide what the client should do after reconnecting, such as fetching a fresh price snapshot before resuming updates. Do not assume reconnecting automatically restores missed messages.
+- **Team cost:** Teams must manage `.proto` contracts, code generation, compatible rollouts, debugging, and load balancing. The benefits should justify that extra work.
+
+**When gRPC fits:** Controlled service-to-service boundaries where high call volume, generated contracts, or streaming provide clear value.
+
+**Lecture examples:** Uber illustrates typed integration across services, Slack illustrates ongoing message exchange, and Google illustrates the internal-service use case. These are teaching examples, not verified descriptions of current deployments.
+
+---
+
+## 5. Choosing REST, GraphQL, or gRPC
+
+| Decision factor | REST | GraphQL | gRPC |
+|---|---|---|---|
+| Main abstraction | Resources and HTTP methods | Schema, fields, and relationships | Typed service methods and messages |
+| Who shapes the response? | The endpoint contract defines the representation. | The client selects fields within the schema. | The RPC contract defines the message type. |
+| Strong fit | Public resources and stable integrations | Different clients need different slices of connected data | Internal typed calls or streaming |
+| Performance advantage | Predictable reads and a straightforward HTTP caching fit | Can reduce client round trips and unused response fields | Can reduce serialization overhead and supports ongoing streams |
+| Failure to watch | Breaking changes or oversized responses | Resolver fan-out and expensive queries | Connection imbalance and harder diagnosis |
+
+**Worked selection for one store:**
+
+1. **Public catalog:** Use REST. Partners want stable product paths, filters, and predictable reads.
+2. **Mobile account dashboard:** Use GraphQL if different clients need different combinations of user and order data and the round-trip savings matter.
+3. **Internal price feed:** Use gRPC server streaming if consumers subscribe once and receive updates continuously.
+4. **Profile photo upload:** Keep a separate REST upload path if it is simpler than adding binary upload handling to GraphQL.
+
+**Architect rule:** Choose per communication boundary. A hybrid is justified when the requirements differ, not because using more protocols is inherently better.
+
+---
+
+## 6. Rate limiting
+
+### 6.1 What it protects
+
+Rate limiting protects finite capacity from buggy clients, accidental surges, and abusive traffic. It also gives clients a fairer share of the service.
+
+Before choosing an algorithm, answer:
+
+- **Who** shares a budget: a user, application, or another documented identity?
+- **What** consumes it: every request equally, or work weighted by cost?
+- **When** does the budget replenish or reset?
+- **Where** is it enforced: one instance or the whole cluster?
+- **What happens** when the budget is exhausted or the limiter is unavailable?
+
+### 6.2 Token bucket: Burst now, replenish over time
+
+Imagine a bucket of tokens. A request spends tokens. Tokens refill at a steady rate until the bucket is full. If a request cannot pay its token cost, apply the exhaustion policy.
+
+**Worked example:** Capacity = **100 tokens**. Refill = **10 tokens per minute**. Each request costs **1 token**. Assume no meaningful refill during each short burst.
+
+| Event | Tokens before | Change | Tokens after |
+|---|---:|---:|---:|
+| Start with a full bucket | 100 | None | 100 |
+| Admit a burst of 100 requests | 100 | Spend 100 | 0 |
+| Another request arrives immediately | 0 | Cannot spend 1 | 0 |
+| Wait one minute with no requests | 0 | Refill 10 | 10 |
+| Admit 6 requests | 10 | Spend 6 | 4 |
+| Wait two more minutes with no requests | 4 | Refill 20 | 24 |
+
+**Capacity controls burst size. Refill controls sustained usage.** A merchant can update many prices quickly after an idle period but cannot sustain that burst rate forever.
+
+### 6.3 Fixed window: Count until a clock boundary
+
+A fixed window maintains a counter for a period, such as a clock minute. The counter resets when the next period starts.
+
+**Worked example: Limit = 100 requests per clock minute.**
+
+1. At `12:00:59`, the caller sends 100 requests. The `12:00` window is full.
+2. At `12:01:00`, a new window begins. The counter is back at zero.
+3. The caller sends another 100 requests.
+4. Both clock windows obey the policy, but the backend sees **200 requests in roughly two seconds**.
+
+The algorithm is not broken. It enforces **100 per clock minute**, not **100 in any rolling 60-second interval**. Use it when simplicity matters and the service can tolerate boundary bursts.
+
+### 6.4 Sliding window: Look backward from the current request
+
+At `12:01:00`, the limiter looks back over the preceding 60 seconds. The requests from `12:00:59` are still recent, so the caller does not get a fresh quota just because the clock minute changed.
+
+| Implementation | What it stores | Trade-off |
+|---|---|---|
+| **Exact sliding log** | Individual request timestamps | Accurate rolling count, but memory grows with traffic. |
+| **Sliding counter approximation** | Counts for smaller time buckets | Less state, but the oldest partially overlapping bucket introduces approximation. |
+
+**Example of the approximation:** If the look-back interval overlaps only part of the oldest bucket, the limiter can estimate how many of that bucket's requests fall inside the interval. It cannot know exactly without storing individual timestamps.
+
+### 6.5 Choose by traffic behavior, not by strictness
+
+| Need | Starting choice | Why |
+|---|---|---|
+| Allow legitimate bursts while bounding sustained traffic | Token bucket | Capacity and refill control different aspects of traffic. |
+| Keep a low-risk limiter easy to implement | Fixed window | One counter per key and window is simple. |
+| Enforce a rolling budget and avoid clock-boundary bursts | Sliding window | Recent requests still count after a clock boundary. |
+
+### 6.6 Tiers, cost, and distributed enforcement
+
+**Tiered limits:** Anonymous, authenticated, and partner callers may have different allowances. Make the policy explicit so clients know which budget applies.
+
+**Cost-aware limits:** A product lookup and a catalog export should not necessarily cost the same. You can give exports a separate quota or charge more tokens for them. The same applies to a cheap GraphQL name lookup versus a query that traverses thousands of related objects.
+
+**Per-server vs global example:**
+
+- Server A allows a caller 100 requests per minute.
+- Server B independently allows the same caller 100.
+- Server C independently allows another 100.
+- If the caller reaches all three, the effective allowance can be **up to 300**, not the intended global 100.
+
+For a **cluster-wide** quota, use shared state such as Redis. Make the admission check and update atomic. If one token remains, two servers must not both read that token and admit two requests.
+
+**Shared-store outage:** A Redis-backed limiter introduces a dependency. **Fail open** and you preserve access but risk overload. **Fail closed** and you protect capacity but may reject legitimate work. Choose per endpoint and business risk; the handout does not prescribe one universal policy.
+
+### 6.7 What happens when the limit is reached?
+
+| Behavior | Example | Design concern |
+|---|---|---|
+| **Reject** | Return HTTP `429` for an over-quota API call. | Give the client clear retry guidance when available. |
+| **Queue** | Accept background work that can be processed later. | Bound the queue and make delayed completion clear. |
+| **Slow down** | Throttle work instead of immediately rejecting it. | Do not let waiting requests consume unbounded resources. |
+
+The algorithm and exhaustion behavior are separate. A token bucket decides whether capacity is available; the product decides what to do when it is not.
+
+**Monitor:** Rejections by caller and endpoint, expensive operations, and legitimate workflows that repeatedly hit limits. If merchants are blocked during a sale, investigate whether the **burst capacity** is too small before raising the **sustained refill rate**.
+
+**Lecture examples:** Shopify illustrates legitimate bursts, GitHub illustrates tiered quotas, Twitter illustrates rolling-window motivation, and Stripe illustrates different exhaustion behaviors for different workloads.
+
+---
+
+## 7. Idempotency
+
+### 7.1 The problem: A timeout does not tell you what happened
+
+**Lost-response dry run:**
+
+| Time | Client sees | Server or business state |
+|---|---|---|
+| 1 | Sends `add $50`. | Request arrives. |
+| 2 | Waits for the response. | Server adds $50 successfully. |
+| 3 | Times out. | The response was lost; the credit still exists. |
+| 4 | Retries the same intended operation. | Without protection, the server adds another $50. |
+| 5 | Receives a success response. | Account received $100 instead of $50. |
+
+The client cannot tell whether the first request never arrived, is still running, or finished and lost its response. A retry-safe design must handle all three possibilities.
+
+### 7.2 Naturally idempotent vs duplicate-sensitive operations
+
+**Idempotent** means repeating the same operation does not create an additional intended business effect. It does not mean every attempt must return the same status code or produce no logs.
+
+| Operation | What repetition does |
+|---|---|
+| Read product 42 | Does not modify the product. |
+| Set email to `new@example.com` | Repeating the same update leaves the same value, assuming no intervening write. |
+| Add $50 to a balance | Can add another $50. |
+| Create an order | Can create another order. |
+| Charge a card, decrement inventory, or send an email | Can repeat a real business effect. |
+
+**Do not blindly replace “add” with “set.”** If two clients both read a $100 balance, then one sets it to $150 and another sets it to $120, one update can overwrite the other. A state-setting operation is useful only when setting that value is the actual business intent and the caller is allowed to do it.
+
+### 7.3 One key per logical operation, not per network attempt
+
+```http
+POST /checkouts
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+```
+
+- Generate one unique key for a new checkout. A UUID is a common choice.
+- Reuse that key on every retry of the same checkout.
+- Generate a different key for a genuinely new checkout, even if the cart contents are identical.
+- Scope the key to the caller and operation. If the same key arrives with a different meaningful payload, such as a different amount, reject the mismatch rather than silently treating it as the original request.
+
+**Why not compare payloads alone?** A customer may intentionally place two identical orders. The key distinguishes **one order retried** from **two separate orders**.
+
+### 7.4 Server-side record and request lifecycle
+
+A durable record can track the caller and operation scope, key, request identity, processing state, and recorded outcome.
+
+| Record state | Meaning | What the server does |
+|---|---|---|
+| **Absent** | No matching operation has been claimed within the supported retention period. | Atomically claim the key before duplicate-sensitive work. |
+| **In progress** | Another attempt already owns the operation. | Wait or return a documented in-progress result. Do not start a second execution. |
+| **Completed** | The operation has a durable recorded outcome. | Return or reuse the original outcome without repeating the effect. |
+
+**Worked retry:** The first checkout takes about 30 seconds. The client retries after about 20 seconds. At that moment there is no completed result to replay, but the key is already claimed. The retry should not start another checkout. After completion, another retry with that key can receive the stored outcome.
+
+### 7.5 Atomicity: Why “check, charge, then save” fails
+
+**Broken sequence:**
+
+1. Request A checks for key `K`. It is absent.
+2. Request B checks for `K` before A saves it. It is also absent.
+3. Both requests perform the charge.
+4. One may fail to insert the duplicate key afterward, but the second charge has already happened.
+
+**Safer sequence:**
+
+1. Enforce a unique constraint on the scoped key.
+2. Claim it before duplicate-sensitive work. Only one concurrent request wins.
+3. Make the business update and durable result consistent. If both live in the same database, use a transaction where appropriate.
+4. Handle a losing request according to the existing record state.
+
+**Important boundary:** A database transaction does not make a remote payment call atomic with your local database. A provider might charge successfully just before your service crashes, leaving the local record unresolved. Where the provider supports it, use a stable provider-side idempotency key and reconcile an uncertain outcome before issuing another charge.
+
+### 7.6 Separate the core operation from downstream side effects
+
+A checkout may create an order, charge a card, update inventory, and send a confirmation email. Returning the same order ID on retries is not enough if each retry still decrements inventory or sends another email.
+
+**Design principle:** Attach each effect to the successful logical operation, not to the arrival of an HTTP request. If downstream work can itself be retried, give that effect a stable identity, such as the order ID plus the effect type, and make the downstream handler duplicate-safe where needed.
+
+### 7.7 Retention, client backoff, and monitoring
+
+- **Retention:** Keep records long enough to cover the retry behavior your API promises. Delete them too early and a delayed retry can look new. Keep them forever and storage grows. The lecture discusses hours to days as examples, not a universal setting.
+- **Client discipline:** Use reasonable timeouts and exponential backoff. Backoff means waiting progressively longer between attempts rather than immediately hammering a slow service. Reuse the same key every time.
+- **Retry eligibility:** Correct validation failures rather than resending the same invalid request. For uncertain writes, follow the endpoint's retry contract rather than assuming every error is safe to retry.
+- **Monitoring:** Track duplicate-key hits, in-progress duplicates, operation latency, and record growth. A spike in key reuse may mean the safeguard is working while slow responses, aggressive client timeouts, or network issues still need attention.
+
+**When it is worth the complexity:** Payments, order creation, inventory changes, and costly or customer-visible side effects. Ordinary reads and genuinely safe state-setting operations usually do not need the same key subsystem.
+
+**Lecture examples:** Stripe illustrates payment retries with the original key, GitHub illustrates in-progress handling, and Shopify illustrates separating core work from side effects.
+
+---
+
+## 8. End-to-end architecture: Checkout during a sale
+
+1. **Browse:** Public clients call paginated REST catalog endpoints. Cache eligible public reads.
+2. **Load the dashboard:** Mobile clients request profile and order fields through GraphQL. Batch nested lookups and bound query cost.
+3. **Distribute prices:** Internal consumers receive updates through gRPC server streaming. Plan for long-lived connections and reconnection.
+4. **Admit traffic:** API instances use a shared token bucket for the merchant's cluster-wide quota. Expensive exports use a separate allowance.
+5. **Start checkout:** The client sends one idempotency key. The API applies its admission policy, validates the request, and atomically claims the operation.
+6. **Apply business effects:** Coordinate order creation, payment, inventory, and email so a transport retry does not repeat them.
+7. **Recover from a lost response:** The client backs off and retries with the same key. The API returns the recorded outcome or the documented in-progress behavior.
+8. **Diagnose problems:** Use rate-limit rejections for capacity issues, resolver metrics for GraphQL fan-out, RPC metrics for uneven internal load, and duplicate-key hits for retry pressure.
+
+**Key distinction:** A retry is still traffic and may be rate-limited. **Rate limiting protects capacity. Idempotency protects the business effect.** Neither replaces the other.
+
+---
+
+## 9. Mini case studies with worked answers
+
+### Case 1: Mobile dashboard on a slow network
+
+**Problem:** The screen needs a user's name, photo, recent orders, and selected order-item fields. REST calls return unused data and require multiple round trips.
+
+**Design:** Use GraphQL for the dashboard if the round-trip savings justify the added server complexity. Model `User → recentOrders → items`. Cap both order and item lists, batch order and item lookups, and estimate query cost before executing expensive shapes. Keep photo uploads on a separate REST path if simpler.
+
+**What to measure:** Client round trips and response size, plus database calls and resolver latency. A smaller client response is not a win if the query overloads the backend.
+
+### Case 2: Internal real-time pricing
+
+**Problem:** Internal services need typed messages and a continuous feed of price changes.
+
+**Design:** Use a `.proto` contract with unary `GetPrice` for a snapshot and server-streaming `WatchPrices` for updates. Use bidirectional streaming only if consumers need to keep sending messages on the same call. Plan how a disconnected consumer refreshes its state and how long-lived connections are balanced.
+
+**What to measure:** RPC latency, active streams, reconnects, and per-instance work. Compare actual serialization costs before making performance claims.
+
+### Case 3: Checkout retries during network instability
+
+**Problem:** The client times out, but the payment may already have succeeded.
+
+**Design:** Generate one key per checkout, claim it atomically, and retain the result for the supported retry period. Return an in-progress outcome for concurrent duplicates. Use a stable downstream payment identity where supported and reconcile unknown payment outcomes. Tie email and inventory effects to the order, not the HTTP attempt.
+
+**What to test:** A lost response after success, two simultaneous requests with the same key, the same key with a different amount, and a crash after the provider accepts the charge but before the local result is saved.
+
+---
+
+## 10. Design review worksheet
+
+| Area | Questions to answer before shipping |
+|---|---|
+| **API style** | Who calls this boundary? Do they need stable resources, flexible field selection, or typed streaming? What complexity does the choice add? |
+| **REST** | Are paths predictable? Can any instance handle a request? How do versions, pagination, filtering, sorting, errors, docs, nesting, and caching work? |
+| **GraphQL** | What relationships can clients traverse? Which resolvers fan out? Where do we batch? How do we bound query cost, handle caching, and separate uploads? |
+| **gRPC** | Which methods are unary or streaming? Who generates the clients? How do we debug traffic, handle browsers, balance connections, and recover streams? |
+| **Rate limiting** | What are the quota identity, burst allowance, sustained rate, and endpoint costs? Is state local or shared? What happens on exhaustion or shared-store failure? |
+| **Idempotency** | Which effects must not repeat? Who creates and reuses the key? What is atomic? How do we handle in-progress duplicates, external effects, retention, and retries? |
+| **Observability** | Which metrics reveal client misuse, backend fan-out, overload, connection imbalance, or retry pressure? |
+
+---
+
+## 11. Interview questions and common mistakes
+
+1. **Is REST just JSON over HTTP?**  
+   No. The lecture emphasizes resource-oriented paths, standard method semantics, stateless requests, and consistent contracts. JSON is a representation format.
+
+2. **Does statelessness mean the system cannot store orders or sessions?**  
+   No. The next request must not depend on one server instance remembering the previous interaction. Durable or shared state can still exist.
+
+3. **Why might one GraphQL request cause 11 database queries?**  
+   One query loads 10 users, then a naive resolver loads orders separately for each user. Batching can load those orders together.
+
+4. **Does adding fields to GraphQL remove the need for compatibility discipline?**  
+   No. Adding a field usually leaves existing selections alone. Removing a field or changing its meaning can still break callers.
+
+5. **Why not use gRPC everywhere?**  
+   Generated contracts and streaming are valuable at some boundaries. Browser support, binary debugging, code generation, and connection-aware load balancing may outweigh those benefits elsewhere.
+
+6. **How do you choose a rate limiter?**  
+   Start with the allowed traffic shape. Use token bucket for bursts plus sustained control, fixed window for simplicity, and sliding window when rolling precision matters.
+
+7. **Why is a local limiter on each server not a global limiter?**  
+   Each server grants its own allowance. A global promise needs coordinated state and an atomic admission decision.
+
+8. **Can a timeout mean the payment succeeded?**  
+   Yes. The response may have been lost after the charge. Retry the same logical operation with the same key according to the API contract.
+
+9. **Why isn't saving the key after processing enough?**  
+   Concurrent attempts can both perform the effect before either saves the key. Claim it atomically before duplicate-sensitive work.
+
+10. **Does a unique constraint guarantee a remote payment happens once?**  
+    No. It coordinates local claims. An uncertain external outcome still needs provider-side duplicate protection or reconciliation.
+
+11. **Can an idempotent retry be rejected by the rate limiter?**  
+    Yes. It is still an incoming request. The key protects the business effect, not the caller's quota.
+
+---
+
+## 12. Quick revision sheet
+
+| Topic | Remember this | Rebuild this example from memory |
+|---|---|---|
+| **REST** | Noun path, HTTP verb, stateless request, predictable contract | Design `GET /products` with filters, sorting, pagination, and actionable errors. |
+| **GraphQL** | Client selects fields; resolvers determine backend cost | Explain why 10 users plus orders can cause 11 queries and how batching can reduce that to 2. |
+| **gRPC** | `.proto` contract, generated clients, binary messages, streaming | Explain why a price feed needs server streaming and why even connection counts can hide uneven load. |
+| **Token bucket** | Capacity controls burst; refill controls sustained rate | Start with 100 tokens, spend them, and explain what 10 tokens per minute allows afterward. |
+| **Fixed window** | Simple counter, hard reset, boundary burst | Explain how two adjacent 100-request windows can admit 200 requests in roughly two seconds. |
+| **Sliding window** | Rolling look-back, exact log or approximate counters | Explain why the requests from the previous clock minute still count. |
+| **Idempotency** | Same logical operation, same key, atomic claim, durable outcome | Walk through a charge that succeeds, loses its response, and is retried without charging again. |
+
+**Final takeaway:** Choose the API style for the communication pattern, the limiter for the traffic pattern, and the idempotency strategy for the consequences of repeating the operation.
