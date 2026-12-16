@@ -1,0 +1,5127 @@
+# Section 14 - Real-Time Communication System Design
+
+## Table of Contents
+
+1. Introduction to Real-Time Communication
+2. Traditional HTTP Communication
+3. Short Polling
+4. Long Polling
+5. Long Polling Architecture
+6. Long Polling Timeouts and Recovery
+7. Advantages and Disadvantages of Long Polling
+8. WebSockets
+9. WebSocket Handshake
+10. WebSocket Architecture
+11. WebSocket Message Lifecycle
+12. WebSocket Reliability
+13. Heartbeats and Connection Management
+14. WebSocket Reconnection and Fallback
+15. Server-Sent Events (SSE)
+16. SSE Architecture and Event Format
+17. SSE Reconnection and Event Recovery
+18. Long Polling vs SSE vs WebSockets
+19. Horizontal Scaling of WebSockets
+20. Sticky Sessions
+21. Connection Servers
+22. Connection Registry
+23. Cross-Server Message Routing
+24. Redis Pub/Sub
+25. RabbitMQ and Kafka Integration
+26. WebSocket Load Balancing
+27. Capacity Estimation
+28. Presence Systems
+29. Heartbeat-Based Presence
+30. Presence State Management
+31. Multi-Device Presence
+32. Distributed Presence Architecture
+33. Presence Scaling Strategies
+34. Eventual Consistency and Graceful Degradation
+35. Mobile Presence
+36. Presence Privacy
+37. State Placement
+38. Backpressure and Burst Handling
+39. Security
+40. Failure Scenarios
+41. Monitoring and Observability
+42. Architecture Trade-Offs
+43. Complete Real-Time System Architecture
+44. Practical Case Studies
+45. Common System Design Mistakes
+46. Interview Questions and Answers
+47. Quick Revision Notes
+48. Important Terminology
+49. Final Architecture Summary
+
+---
+
+# 1. Introduction to Real-Time Communication
+
+Real-time communication is the ability of a system to exchange information between clients and servers with minimal delay.
+
+Instead of requiring users to manually refresh an application, real-time systems automatically deliver updates when events occur.
+
+## Real-World Examples
+
+- WhatsApp messages.
+- Slack notifications.
+- Discord chat messages.
+- Google Docs collaborative editing.
+- Figma cursor movements.
+- Live sports scores.
+- Stock market dashboards.
+- Multiplayer games.
+- Food delivery tracking.
+- GitHub Actions build progress.
+- Online and offline status indicators.
+
+## Main Objective
+
+Deliver information as soon as it becomes available while maintaining:
+
+- Low latency.
+- Reliability.
+- Scalability.
+- Connection efficiency.
+- Fault tolerance.
+- Security.
+- Privacy.
+
+## Main Communication Techniques
+
+1. Short Polling.
+2. Long Polling.
+3. WebSockets.
+4. Server-Sent Events (SSE).
+
+Each technique solves a different communication requirement.
+
+## Core System Design Principle
+
+Do not choose WebSockets simply because the application requires real-time communication.
+
+First understand:
+
+- Direction of communication.
+- Frequency of updates.
+- Expected latency.
+- Number of concurrent users.
+- Reliability requirements.
+- Network compatibility.
+- Infrastructure complexity.
+
+## Source Note
+
+These notes are based on the Section 14 course handout.
+
+Company-specific examples, heartbeat intervals, timeout values, and scale thresholds are course illustrations rather than independently verified current production implementation details.
+
+Additional architecture examples and calculations are illustrative system-design choices.
+
+---
+
+# 2. Traditional HTTP Communication
+
+Traditional HTTP follows a request-response model.
+
+The client sends a request.
+
+The server processes the request and returns a response.
+
+## Basic Architecture
+
+    Client
+       |
+       | HTTP Request
+       v
+    Server
+       |
+       | HTTP Response
+       v
+    Client
+
+## Example
+
+A user opens a website to check notifications.
+
+    Browser ---- GET /notifications ----> Server
+
+    Browser <--- Notification Data ------ Server
+
+The HTTP operation completes.
+
+The server cannot deliver another ordinary response without an associated request.
+
+HTTP connections themselves may be reused through keep-alive or multiplexing, but ordinary request-response semantics still require a request.
+
+## Problem
+
+Suppose another notification arrives after the response has completed.
+
+The browser does not automatically know about the new notification.
+
+The browser must:
+
+- Refresh the page.
+- Send another request.
+- Maintain a streaming request.
+- Or use another real-time communication mechanism.
+
+## Why Traditional Request-Response Is Insufficient
+
+Applications such as chat systems require the server to deliver information without waiting for the user to manually request it.
+
+Examples:
+
+- Incoming chat messages.
+- Typing indicators.
+- Live notifications.
+- Online status updates.
+- Collaborative edits.
+
+This leads to different real-time communication techniques.
+
+---
+
+# 3. Short Polling
+
+Short polling is the simplest approach to checking for new data.
+
+The client repeatedly sends HTTP requests to the server at regular intervals.
+
+## Example
+
+A browser checks for notifications every five seconds.
+
+    Time 0s:
+    Client ---- Any updates? ----> Server
+    Client <--- No updates ------- Server
+
+    Time 5s:
+    Client ---- Any updates? ----> Server
+    Client <--- No updates ------- Server
+
+    Time 10s:
+    Client ---- Any updates? ----> Server
+    Client <--- New Message ------ Server
+
+    Time 15s:
+    Client ---- Any updates? ----> Server
+    Client <--- No updates ------- Server
+
+## Architecture
+
+    Browser
+       |
+       | Request every 5 seconds
+       v
+    Application Server
+       |
+       v
+    Database
+
+The client continues polling whether new information exists or not.
+
+## JavaScript Example
+
+    async function checkNotifications() {
+        const response = await fetch("/notifications");
+        const notifications = await response.json();
+
+        console.log(notifications);
+    }
+
+    setInterval(checkNotifications, 5000);
+
+This is a simplified example. Production implementations should handle errors, cancellation, and overlapping requests.
+
+## Main Problems
+
+### Unnecessary Requests
+
+Most requests may return no new data.
+
+The server still needs to:
+
+- Process the request.
+- Authenticate the client.
+- Read application state.
+- Generate a response.
+
+### Increased Latency
+
+If polling occurs every five seconds, an event created just after the previous poll may wait almost five seconds before reaching the client.
+
+### High Server Load
+
+Suppose:
+
+    Active users = 1,000,000
+
+    Polling interval = 5 seconds
+
+Requests per second:
+
+    1,000,000 / 5
+
+    = 200,000 requests per second
+
+Even if almost nothing changes, the system continues receiving approximately 200,000 requests per second.
+
+### Network and Battery Consumption
+
+Frequent requests increase:
+
+- Bandwidth usage.
+- Mobile battery consumption.
+- Server CPU utilization.
+- Database load.
+
+## Advantages
+
+- Very simple to implement.
+- Broad HTTP compatibility.
+- Easy to debug.
+- No continuously held application request is necessary.
+
+## Disadvantages
+
+- Wasteful when updates are infrequent.
+- Delayed event delivery.
+- Repeated request overhead.
+- Poor efficiency at large scale.
+
+## When to Use Short Polling
+
+- Small applications.
+- Infrequent status checks.
+- Low-priority background updates.
+- Systems where several seconds or minutes of delay are acceptable.
+
+---
+
+# 4. Long Polling
+
+Long polling improves traditional polling by allowing the server to wait for new data before responding.
+
+Instead of immediately returning an empty response, the server keeps the request open until:
+
+- An event becomes available.
+- A timeout occurs.
+- The connection closes.
+
+## Mental Model
+
+Short polling:
+
+    Client: Anything new?
+    Server: No.
+
+    Client: Anything new?
+    Server: No.
+
+    Client: Anything new?
+    Server: Yes!
+
+Long polling:
+
+    Client: Tell me when something new happens.
+
+    Server waits...
+
+    Server waits...
+
+    Event occurs.
+
+    Server: Here is the update!
+
+The client then immediately creates another long-poll request.
+
+## Real-Life Analogy
+
+Imagine calling a pizza restaurant.
+
+Short polling:
+
+You call every minute to ask whether your pizza is ready.
+
+Long polling:
+
+You stay on the phone until the restaurant tells you that your pizza is ready.
+
+Long polling reduces unnecessary repeated requests.
+
+## Long Polling Communication Flow
+
+    Client                         Server
+       |                              |
+       |------- HTTP Request -------> |
+       |                              |
+       |          Waiting...          |
+       |                              |
+       |          Event Arrives       |
+       |                              |
+       |<------ HTTP Response ------- |
+       |                              |
+       |------- New Request --------> |
+       |                              |
+       |          Waiting...          |
+       |                              |
+
+Every response completes the current HTTP request.
+
+A new request must then be created.
+
+## Important Characteristics
+
+- Uses ordinary HTTP.
+- Holds the response until data is available or a timeout occurs.
+- Supports near-real-time updates.
+- Requires a new request after each completed response.
+- Does not create a persistent bidirectional application channel.
+
+---
+
+# 5. Long Polling Architecture
+
+Consider a notification system where Alice is waiting for new notifications.
+
+## High-Level Architecture
+
+    Alice's Browser
+           |
+           | GET /notifications
+           v
+    Load Balancer
+           |
+           v
+    Long Polling Server
+           |
+           v
+    Waiting Request Registry
+           ^
+           |
+    Notification Service
+           ^
+           |
+    Application Events
+
+## Step-by-Step Working
+
+### Step 1: Client Opens Request
+
+Alice's browser sends a request.
+
+    GET /notifications?after=100
+
+The parameter indicates the last event Alice has already received.
+
+### Step 2: Server Checks Existing Events
+
+The server checks whether any event exists after event 100.
+
+If an event already exists, it can return immediately.
+
+Otherwise, the server registers the request as a waiting request.
+
+### Step 3: Register the Waiter
+
+The server maintains a logical mapping:
+
+    user-A --> waiting HTTP request
+
+### Step 4: New Event Occurs
+
+Another user sends Alice a message.
+
+The notification service creates an event.
+
+    Event ID: 101
+    Recipient: Alice
+    Type: NEW_MESSAGE
+
+### Step 5: Locate the Waiting Request
+
+The event-routing layer identifies Alice's pending request.
+
+### Step 6: Complete the Response
+
+The server returns event 101.
+
+### Step 7: Client Reconnects
+
+Alice processes event 101 and creates another request.
+
+    GET /notifications?after=101
+
+The cycle continues.
+
+## Waiter Registry
+
+A simple logical registry could look like:
+
+| User ID | Waiting Server | Request ID |
+|---|---|---|
+| Alice | Server 1 | R101 |
+| Bob | Server 2 | R102 |
+| Carol | Server 3 | R103 |
+
+At scale, the system needs a way to locate the server that owns the waiting request.
+
+## Long Polling Client Example
+
+    let cursor = 0;
+
+    function sleep(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function longPoll() {
+        while (true) {
+            try {
+                const response = await fetch(
+                    `/events?after=${cursor}`
+                );
+
+                if (response.status === 204) {
+                    continue;
+                }
+
+                if (!response.ok) {
+                    throw new Error("Request failed");
+                }
+
+                const events = await response.json();
+
+                for (const event of events) {
+                    console.log(event);
+                    cursor = event.id;
+                }
+
+            } catch (error) {
+                await sleep(2000);
+            }
+        }
+    }
+
+    longPoll();
+
+This example assumes the server returns events in cursor order.
+
+A production implementation should include cancellation, deduplication, bounded exponential backoff, and authentication recovery.
+
+---
+
+# 6. Long Polling Timeouts and Recovery
+
+## Why Timeouts Are Necessary
+
+A long-poll request cannot always remain open indefinitely.
+
+Connections may be terminated by:
+
+- Browsers.
+- Application servers.
+- Reverse proxies.
+- Load balancers.
+- Network equipment.
+- Corporate firewalls.
+
+The lecture uses illustrative timeout examples:
+
+- Approximately 30 seconds in one browser-related example.
+- Approximately two minutes in one load-balancer example.
+
+These are not universal browser or infrastructure limits.
+
+## Timeout Flow
+
+    Client
+       |
+       | Long Poll Request
+       v
+    Server
+       |
+       | Wait for Event
+       |
+       | No Event Arrives
+       |
+       | Timeout
+       v
+    Empty Response
+       |
+       v
+    Client Opens New Request
+
+Timeouts are normal in long polling.
+
+The client should not assume that every timeout indicates a broken application.
+
+## Missed Events During Reconnection
+
+Consider:
+
+    Client receives Event 101.
+
+    Existing request closes.
+
+    Event 102 occurs.
+
+    Event 103 occurs.
+
+    Client establishes a new request.
+
+Without recovery information, events 102 and 103 could be missed.
+
+## Solution: Catch-Up Cursor
+
+The client stores the last successfully processed event position.
+
+    Last processed event = 101
+
+During reconnection:
+
+    GET /events?after=101
+
+The server returns:
+
+    Event 102
+    Event 103
+
+After processing:
+
+    Cursor = 103
+
+## Types of Catch-Up Positions
+
+- Sequence number.
+- Event ID.
+- Timestamp.
+- Database cursor.
+- Stream offset.
+- Opaque resume token.
+
+## Timestamp Limitation
+
+Multiple events may have the same timestamp.
+
+Device clocks may also differ.
+
+A server-generated sequence or stable compound cursor is often a better recovery position when ordering is important.
+
+## Important Principle
+
+    Reconnection restores communication.
+
+    Catch-up restores missing application state.
+
+Both are necessary when continuity matters.
+
+## Infrastructure Timeout Alignment
+
+The application should coordinate its own long-poll timeout with intermediary timeout settings.
+
+For example, if an intermediary closes idle requests after an illustrative 60 seconds, the application could normally complete its request before that limit.
+
+This helps avoid unexpected disconnects and error-driven reconnect loops.
+
+---
+
+# 7. Advantages and Disadvantages of Long Polling
+
+## Advantages
+
+- Uses ordinary HTTP.
+- Broad infrastructure compatibility.
+- Lower empty-request volume than short polling.
+- Near-real-time event delivery.
+- Relatively straightforward implementation.
+- Useful behind restrictive corporate proxies.
+- Suitable for occasional notifications.
+
+## Disadvantages
+
+- Requires a new request after every response.
+- Many concurrent waiting connections.
+- Repeated HTTP header overhead.
+- Potential event gaps during reconnection.
+- Connection resource consumption.
+- Inefficient for high-frequency bidirectional communication.
+
+## Connection Cost
+
+Each waiting request may consume:
+
+- Memory.
+- Socket resources.
+- File descriptors.
+- Request metadata.
+- Timeout tracking.
+- Authentication context.
+
+Efficient asynchronous servers can hold many waiting requests without requiring one operating-system thread per request.
+
+## Suitable Applications
+
+- Occasional notifications.
+- Business dashboards.
+- Live comments.
+- Status updates.
+- Compatibility-oriented real-time applications.
+
+## Poor Use Cases
+
+- Multiplayer games.
+- Continuous collaborative editing.
+- High-frequency chat traffic.
+- Frequent typing and cursor updates.
+
+These workloads generally benefit from a persistent bidirectional channel.
+
+---
+
+# 8. WebSockets
+
+WebSockets provide persistent bidirectional communication between a client and a server.
+
+Unlike traditional HTTP request-response communication, both parties can independently send application messages over the established channel.
+
+## Basic Architecture
+
+    Client <====================> Server
+
+        Persistent Connection
+
+The connection remains open while communication continues.
+
+## Bidirectional Communication
+
+Client to Server:
+
+- Send chat message.
+- Update cursor position.
+- Send typing indicator.
+- Send game action.
+
+Server to Client:
+
+- Deliver incoming chat message.
+- Publish presence update.
+- Push collaboration changes.
+- Send updated game state.
+
+Both sides can communicate without waiting for a new ordinary HTTP request.
+
+## Real-Life Analogy
+
+Traditional HTTP is like exchanging letters.
+
+WebSockets are like a phone call.
+
+Once the call is established, either person can speak whenever needed.
+
+## Why WebSockets Are Useful
+
+Consider a chat application where Alice and Bob are exchanging messages continuously.
+
+With long polling, each delivered response requires another request.
+
+With WebSockets, both users maintain active channels.
+
+Messages flow immediately over the established connections.
+
+## Common Use Cases
+
+- Real-time chat.
+- Multiplayer games.
+- Collaborative editing.
+- Trading interfaces.
+- Interactive dashboards.
+- Live location tracking.
+- Cursor and selection synchronization.
+- Presence notifications.
+
+## Technologies
+
+WebSocket applications may be implemented using:
+
+- Native browser WebSocket API.
+- Java Spring WebSocket.
+- Netty.
+- Node.js WebSocket libraries.
+- SignalR in ASP.NET Core.
+- Socket.IO.
+
+Important:
+
+Socket.IO and SignalR provide higher-level communication abstractions and should not be treated as identical to the native WebSocket protocol.
+
+---
+
+# 9. WebSocket Handshake
+
+A WebSocket connection commonly begins with an HTTP/1.1 upgrade handshake.
+
+The client asks the server to switch from HTTP request-response communication to the WebSocket protocol.
+
+## Step 1: Client Upgrade Request
+
+Illustrative HTTP request:
+
+    GET /chat HTTP/1.1
+    Host: example.com
+    Upgrade: websocket
+    Connection: Upgrade
+    Sec-WebSocket-Key: <random-key>
+    Sec-WebSocket-Version: 13
+    Origin: https://example.com
+
+## Step 2: Server Accepts Upgrade
+
+Illustrative response:
+
+    HTTP/1.1 101 Switching Protocols
+    Upgrade: websocket
+    Connection: Upgrade
+    Sec-WebSocket-Accept: <calculated-value>
+
+## Step 3: Persistent Communication Begins
+
+    Browser                         Server
+       |                               |
+       |----- HTTP Upgrade Request --> |
+       |                               |
+       |<---- 101 Switching Protocols -|
+       |                               |
+       |<====== WebSocket Channel ====>|
+       |                               |
+       |------ Application Message --> |
+       |                               |
+       |<----- Application Message ----|
+       |                               |
+
+After the successful upgrade, application messages are carried in WebSocket frames.
+
+The application no longer needs to send a complete HTTP request for every message.
+
+Other HTTP versions can establish WebSockets using different mechanisms.
+
+## WebSocket URL Schemes
+
+    ws://example.com/chat
+
+Unencrypted WebSocket connection.
+
+    wss://example.com/chat
+
+WebSocket connection protected by TLS.
+
+Production internet-facing applications should generally use WSS.
+
+## Important Distinction
+
+The WebSocket handshake establishes the communication channel.
+
+It does not automatically establish:
+
+- Business-level delivery guarantees.
+- User permissions for every action.
+- Message ordering across reconnects.
+- Durable application state.
+
+These responsibilities belong to the application.
+
+---
+
+# 10. WebSocket Architecture
+
+## Basic Architecture
+
+    Browser / Mobile Client
+               |
+               | WebSocket Connection
+               v
+        Load Balancer
+               |
+               v
+        WebSocket Server
+               |
+               v
+        Application Services
+               |
+               v
+            Database
+
+## Major Components
+
+### Client
+
+Responsible for:
+
+- Establishing the connection.
+- Sending application messages.
+- Receiving updates.
+- Handling disconnections.
+- Reconnecting.
+- Maintaining recovery state.
+
+### Load Balancer
+
+Responsible for:
+
+- Distributing new connections.
+- Routing connection-establishment requests.
+- Detecting unhealthy servers.
+- Supporting long-lived connections.
+
+### WebSocket Server
+
+Responsible for:
+
+- Owning active sockets.
+- authenticating connections.
+- Receiving and sending frames.
+- Maintaining local connection state.
+- Heartbeat processing.
+- Detecting disconnections.
+
+### Application Services
+
+Responsible for:
+
+- Business logic.
+- Message validation.
+- Authorization.
+- Data persistence.
+- Event generation.
+- Room or conversation management.
+
+### Database
+
+Responsible for storing durable application state.
+
+The database should not depend on a particular active socket remaining connected.
+
+## JavaScript WebSocket Example
+
+    const socket = new WebSocket(
+        "wss://example.com/chat"
+    );
+
+    socket.onopen = function () {
+        console.log("Connected");
+
+        socket.send(JSON.stringify({
+            type: "CHAT_MESSAGE",
+            messageId: "M101",
+            content: "Hello"
+        }));
+    };
+
+    socket.onmessage = function (event) {
+        console.log("Received:", event.data);
+    };
+
+    socket.onerror = function (error) {
+        console.log("WebSocket error:", error);
+    };
+
+    socket.onclose = function () {
+        console.log("Connection closed");
+    };
+
+This demonstrates the native browser API.
+
+Production applications need authentication, reconnection, validation, buffering limits, and recovery logic as appropriate.
+
+---
+
+# 11. WebSocket Message Lifecycle
+
+Consider Alice sending a chat message to Bob.
+
+## Step-by-Step Flow
+
+1. Alice establishes a WebSocket connection.
+2. Bob establishes a WebSocket connection.
+3. Alice creates a message.
+4. The application assigns a message ID.
+5. Alice sends the message through her WebSocket.
+6. The server receives and validates the message.
+7. Business logic processes and persists the message when required.
+8. The routing service locates Bob's connection.
+9. The message is forwarded to Bob.
+10. Bob processes the message.
+11. Bob sends an acknowledgement if required.
+12. Delivery state is updated.
+
+## Communication Flow
+
+    Alice
+      |
+      | Send Message
+      v
+    WebSocket Server
+      |
+      v
+    Message Service
+      |
+      v
+    Message Routing
+      |
+      v
+    Bob's WebSocket
+      |
+      v
+    Bob
+
+## WebSocket Message Envelope
+
+Illustrative JSON:
+
+    {
+        "type": "CHAT_MESSAGE",
+        "messageId": "M101",
+        "conversationId": "C100",
+        "senderId": "Alice",
+        "recipientId": "Bob",
+        "sequenceNumber": 42,
+        "payload": {
+            "content": "Hello Bob"
+        }
+    }
+
+This is an application-defined message format.
+
+It is not part of the WebSocket protocol itself.
+
+## Why Message Types Are Necessary
+
+One connection may carry different events:
+
+    CHAT_MESSAGE
+    MESSAGE_ACK
+    TYPING_STARTED
+    TYPING_STOPPED
+    PRESENCE_UPDATE
+    HEARTBEAT
+    ROOM_UPDATE
+    CURSOR_MOVE
+
+The message type allows the application to process each event appropriately.
+
+## Supported Data Types
+
+WebSockets can carry:
+
+- Text frames.
+- Binary frames.
+
+Applications can use:
+
+- JSON.
+- Protocol Buffers.
+- MessagePack.
+- Other application-specific formats.
+
+WebSockets reduce repeated HTTP overhead but still have their own framing and transport costs.
+
+---
+
+# 12. WebSocket Reliability
+
+A common misconception is that WebSockets automatically guarantee reliable business-message delivery.
+
+WebSockets use an underlying reliable transport, commonly TCP.
+
+TCP provides ordered byte-stream delivery while the connection operates.
+
+However, it does not guarantee that an application event was durably accepted or processed before the connection failed.
+
+## Example: Lost Connection
+
+Alice sends message M101.
+
+The server receives the message.
+
+Before Alice receives confirmation, her internet connection drops.
+
+Alice does not know whether:
+
+- The server received the message.
+- The server persisted the message.
+- Bob received the message.
+- The message was lost before processing.
+
+## Transport Reliability vs Application Reliability
+
+| Transport Reliability | Application Reliability |
+|---|---|
+| Ordered bytes while connected | Correct business-event processing |
+| Network-level retransmission | Application retry |
+| Detects transport failures | Tracks message acceptance |
+| Does not define read receipts | Supports application acknowledgements |
+| Does not recover old sessions automatically | Supports reconnect and catch-up |
+
+## Application-Level Reliability Mechanisms
+
+- Unique message IDs.
+- Sequence numbers.
+- Acknowledgements.
+- Retry policies.
+- Deduplication.
+- Durable event storage.
+- Catch-up APIs.
+- Logical session recovery.
+
+## Acknowledgement Example
+
+    Alice ---- Message M101 ----> Server
+
+    Alice <--- ACK M101 -------- Server
+
+The acknowledgement must have a clearly defined meaning.
+
+For example:
+
+- Received by the server.
+- Validated.
+- Persisted.
+- Delivered to the recipient.
+- Processed by the recipient.
+
+These are different delivery stages.
+
+## Retry Example
+
+    Alice sends M101.
+
+    Server accepts M101.
+
+    ACK is lost.
+
+    Alice reconnects.
+
+    Alice retries M101.
+
+    Server recognizes M101.
+
+    Server returns existing acceptance state.
+
+Stable message IDs prevent retries from creating duplicate logical messages.
+
+## Sequence Number Recovery
+
+Suppose a client has processed:
+
+    Event 101
+    Event 102
+    Event 103
+
+The WebSocket disconnects.
+
+While disconnected:
+
+    Event 104
+    Event 105
+    Event 106
+
+When the client reconnects, it requests events after 103.
+
+    GET /messages?after=103
+
+The server returns the missing events if they are still retained.
+
+The client resumes live communication.
+
+## Catch-Up and Live Stream Race
+
+Recovery must avoid a gap between fetching missed messages and subscribing to new messages.
+
+Possible design:
+
+1. Establish the new connection.
+2. Obtain a consistent recovery position.
+3. Replay retained events after the old cursor.
+4. Buffer newer live events during recovery.
+5. Process buffered events with deduplication.
+6. Continue live delivery.
+
+## Key Principle
+
+    A healthy connection does not prove successful processing.
+
+    A failed connection does not prove unsuccessful processing.
+
+---
+
+# 13. Heartbeats and Connection Management
+
+WebSocket connections can become inactive without immediately closing.
+
+This is sometimes called a stale or half-open connection.
+
+## Causes
+
+- Network failure.
+- Device shutdown.
+- Laptop sleep.
+- Mobile application suspension.
+- Intermediate proxy termination.
+- Wi-Fi to cellular switching.
+- Server restart.
+
+## Problem
+
+The server may believe a client is connected even though the client is unreachable.
+
+Messages sent toward that connection may not reach the destination.
+
+## Solution: Heartbeats
+
+A heartbeat is a small periodic signal that provides evidence of connection liveness.
+
+## Heartbeat Flow
+
+    Client                         Server
+       |                              |
+       |----------- Ping -----------> |
+       |<---------- Pong ------------ |
+       |                              |
+       |           Wait               |
+       |                              |
+       |----------- Ping -----------> |
+       |<---------- Pong ------------ |
+
+If the expected response does not arrive within the configured tolerance, the system can consider the connection stale.
+
+## Protocol-Level Ping/Pong
+
+WebSocket defines Ping and Pong control frames.
+
+Servers and suitable WebSocket libraries can use them for connection health checks.
+
+Browser JavaScript does not directly expose native protocol-level Ping/Pong methods.
+
+Browser applications can instead use application-level heartbeat messages when needed.
+
+## Application-Level Heartbeat
+
+Illustrative messages:
+
+    {
+        "type": "PING"
+    }
+
+    {
+        "type": "PONG"
+    }
+
+## Heartbeat Trade-Off
+
+| Frequent Heartbeats | Less Frequent Heartbeats |
+|---|---|
+| Faster failure detection | Slower failure detection |
+| Higher bandwidth | Lower bandwidth |
+| More timer processing | Less timer processing |
+| Greater battery impact | Better battery efficiency |
+
+## Connection Lifecycle
+
+    CONNECTING
+         |
+         v
+       ACTIVE
+         |
+         | Missing Heartbeats
+         v
+       STALE
+         |
+         v
+     DISCONNECTED
+         |
+         v
+      RECONNECTING
+         |
+         v
+       ACTIVE
+
+## Important Distinction
+
+Connection liveness is not the same as human activity.
+
+A user can leave their laptop open for hours while not actively using the application.
+
+---
+
+# 14. WebSocket Reconnection and Fallback
+
+WebSocket disconnections are normal in distributed systems.
+
+The application must recover without losing important state.
+
+## Reconnection Flow
+
+    Active WebSocket
+           |
+           v
+    Connection Failure
+           |
+           v
+    Wait Using Backoff
+           |
+           v
+    Establish New Connection
+           |
+           v
+    Authenticate / Resume
+           |
+           v
+    Recover Missing Events
+           |
+           v
+    Resume Live Communication
+
+## Exponential Backoff
+
+Avoid reconnecting continuously after every failure.
+
+Illustrative retry schedule:
+
+| Attempt | Delay |
+|---|---:|
+| 1 | 1 second |
+| 2 | 2 seconds |
+| 3 | 4 seconds |
+| 4 | 8 seconds |
+| 5 | 16 seconds |
+
+Production systems usually cap the delay and add jitter.
+
+    delay = min(maxDelay, initialDelay × 2^attempt)
+
+Jitter adds randomness so many clients do not reconnect at the same instant.
+
+## Reconnection Storm
+
+Suppose a WebSocket server handling 100,000 connections fails.
+
+All 100,000 clients may attempt to reconnect.
+
+This increases load on:
+
+- Load balancers.
+- Authentication services.
+- Connection servers.
+- Connection registries.
+- Presence services.
+- Catch-up systems.
+
+Exponential backoff, jitter, and admission controls help reduce the spike.
+
+## JavaScript Reconnection Example
+
+    let socket;
+    let attempt = 0;
+
+    function connect() {
+        socket = new WebSocket(
+            "wss://example.com/chat"
+        );
+
+        socket.onopen = function () {
+            attempt = 0;
+
+            console.log("Connected");
+
+            // Recover missed events here.
+        };
+
+        socket.onmessage = function (event) {
+            console.log(event.data);
+        };
+
+        socket.onclose = function () {
+            const baseDelay = Math.min(
+                30000,
+                1000 * Math.pow(2, Math.min(attempt, 10))
+            );
+
+            const delay = baseDelay + Math.random() * 500;
+
+            attempt++;
+
+            setTimeout(connect, delay);
+        };
+    }
+
+    connect();
+
+This is an illustrative example.
+
+A production version should prevent duplicate reconnect timers, distinguish intentional closure, and reset retry attempts after a sufficiently stable connection.
+
+## Fallback Strategy
+
+Some networks may not support WebSocket communication reliably.
+
+An application can attempt:
+
+    WebSocket
+        |
+        | Connection Cannot Be Maintained
+        v
+    Long Polling
+
+For one-way workloads, SSE can also be a suitable alternative.
+
+## Important Principle
+
+The logical subscription and message position should survive a transport change.
+
+---
+
+# 15. Server-Sent Events (SSE)
+
+Server-Sent Events provide continuous one-way communication from a server to a browser over HTTP.
+
+The client establishes one HTTP request.
+
+The server keeps the response open and streams events whenever new information becomes available.
+
+## Basic Architecture
+
+    Browser ---- HTTP Subscription ----> Server
+
+    Browser <====== Event Stream ======= Server
+
+The application event stream is unidirectional.
+
+The server can continuously send updates.
+
+The browser uses separate HTTP requests if it needs to send application data back to the server.
+
+## Mental Model
+
+SSE is similar to subscribing to a live news feed.
+
+The browser listens.
+
+The server publishes updates.
+
+## Why SSE Exists
+
+Not every real-time application needs bidirectional communication.
+
+Examples:
+
+- Live sports scores.
+- Build progress.
+- Deployment status.
+- Stock price updates.
+- Notification feeds.
+- Monitoring dashboards.
+- Order tracking.
+
+For these workloads, a bidirectional WebSocket channel may introduce unnecessary complexity.
+
+## Important Characteristics
+
+- Uses HTTP streaming.
+- Server-to-client event delivery.
+- Text-oriented event format.
+- Built-in browser reconnection.
+- Supports event IDs.
+- No new request required for every delivered event while the stream remains open.
+
+---
+
+# 16. SSE Architecture and Event Format
+
+## Architecture
+
+    Browser
+       |
+       | GET /events
+       v
+    Load Balancer
+       |
+       v
+    SSE Server
+       ^
+       |
+    Event Service
+       ^
+       |
+    Business Applications
+
+The SSE server maintains open response streams for subscribed clients.
+
+When an event occurs, the SSE server writes the event into the appropriate response stream.
+
+## HTTP Response Headers
+
+Illustrative response:
+
+    HTTP/1.1 200 OK
+    Content-Type: text/event-stream
+    Cache-Control: no-cache
+
+The server keeps the response stream open.
+
+Infrastructure buffering must be configured appropriately so updates reach clients promptly.
+
+## SSE Event Format
+
+    id: 101
+    event: notification
+    data: {"message":"New notification"}
+
+A blank line terminates each event.
+
+Another example:
+
+    id: 102
+    event: deployment
+    data: {"status":"IN_PROGRESS","progress":60}
+
+    id: 103
+    event: deployment
+    data: {"status":"COMPLETED","progress":100}
+
+## Event Fields
+
+| Field | Purpose |
+|---|---|
+| id | Identifies the event position |
+| event | Specifies the event type |
+| data | Contains text event payload |
+| retry | Suggests reconnection delay in milliseconds |
+
+JSON can be carried as text inside the data field.
+
+## JavaScript SSE Example
+
+    const eventSource = new EventSource("/events");
+
+    eventSource.onopen = function () {
+        console.log("SSE stream connected");
+    };
+
+    eventSource.onmessage = function (event) {
+        console.log(event.data);
+    };
+
+    eventSource.addEventListener(
+        "notification",
+        function (event) {
+            const data = JSON.parse(event.data);
+
+            console.log(data.message);
+        }
+    );
+
+    eventSource.onerror = function () {
+        console.log("SSE connection interrupted");
+    };
+
+## Java Spring Boot SSE Example
+
+    import org.springframework.web.bind.annotation.GetMapping;
+    import org.springframework.web.bind.annotation.RestController;
+    import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+    import java.io.IOException;
+
+    @RestController
+    public class NotificationController {
+
+        @GetMapping("/events")
+        public SseEmitter streamEvents() throws IOException {
+
+            SseEmitter emitter = new SseEmitter(30000L);
+
+            emitter.send(
+                SseEmitter.event()
+                    .id("101")
+                    .name("notification")
+                    .data("Connected to notification stream")
+            );
+
+            return emitter;
+        }
+    }
+
+This example creates an SSE stream and sends an initial event.
+
+In a real application:
+
+- Emitters would be registered by user or subscription.
+- Events would arrive from business services.
+- Completed and disconnected emitters would be removed.
+- Heartbeats might keep intermediaries from closing idle streams.
+- Replay history would support recovery when necessary.
+
+## SSE Heartbeats
+
+A server can periodically send a comment to keep the stream active.
+
+    : heartbeat
+
+Comments are ignored as application events by the browser.
+
+They can still help maintain network activity through intermediaries.
+
+---
+
+# 17. SSE Reconnection and Event Recovery
+
+One major advantage of SSE is automatic browser reconnection.
+
+If the connection closes unexpectedly, the EventSource implementation can attempt to reconnect.
+
+## Reconnection Example
+
+The browser receives:
+
+    Event 101
+    Event 102
+    Event 103
+
+The network disconnects.
+
+During the disconnection:
+
+    Event 104
+    Event 105
+
+When reconnecting, the browser can send:
+
+    Last-Event-ID: 103
+
+The server can replay events after 103 if the required history is retained.
+
+## Recovery Flow
+
+    Browser Receives Event 103
+                 |
+                 v
+        Connection Disconnects
+                 |
+                 v
+        Automatic Reconnection
+                 |
+                 v
+        Last-Event-ID: 103
+                 |
+                 v
+        Replay Events 104 and 105
+                 |
+                 v
+        Resume Live Stream
+
+## Important Limitation
+
+Automatic reconnection does not automatically guarantee event recovery.
+
+The server still needs:
+
+- Event identifiers.
+- Retained event history.
+- A replay or catch-up implementation.
+- Appropriate retention policy.
+- Duplicate handling.
+
+## Event History Expiration
+
+Suppose a client reconnects using event ID 100.
+
+The server has already deleted all events before 500.
+
+The server cannot replay the entire missing range.
+
+Possible recovery:
+
+1. Inform the client that its cursor is outdated.
+2. Fetch a fresh application snapshot.
+3. Establish a new recovery position.
+4. Resume live streaming.
+
+This applies to other real-time transports as well.
+
+## Advantages of SSE Recovery
+
+- Less custom reconnect code than native WebSockets.
+- Built-in last-event-ID mechanism.
+- Simple one-way event delivery.
+- Useful for notification and dashboard workloads.
+
+## Limitations of SSE
+
+- One-way application event stream.
+- Text-oriented payloads.
+- Intermediary buffering can introduce delay.
+- Browser connection limits may matter, especially with HTTP/1.x.
+- HTTP/2 multiplexing can reduce some connection-limit problems.
+- Native EventSource has limitations around custom request headers.
+- Not appropriate for heavy binary or continuous bidirectional traffic.
+
+---
+
+# 18. Long Polling vs SSE vs WebSockets
+
+## Complete Comparison
+
+| Feature | Short Polling | Long Polling | SSE | WebSockets |
+|---|---|---|---|---|
+| Communication | Client request | Delayed server response | Server to client | Bidirectional |
+| Connection Model | Repeated requests | Repeated held requests | Persistent HTTP stream | Persistent channel |
+| Update Latency | Depends on interval | Low | Low | Low |
+| Reconnect Per Event | New poll | Yes | No | No |
+| Binary Support | Through HTTP | Through HTTP | Text event format | Yes |
+| Automatic Reconnect | Custom | Custom | Browser-managed | Custom or library-managed |
+| Recovery Mechanism | Cursor | Cursor | Event ID | Application-defined |
+| HTTP Compatibility | High | High | Generally high | Infrastructure must support WebSockets |
+| Complexity | Low | Low to moderate | Low to moderate | Moderate to high |
+| Best Use Case | Periodic checks | Occasional updates | One-way streaming | Frequent two-way communication |
+
+## How to Choose
+
+### Choose Short Polling When
+
+- Updates are not urgent.
+- Traffic is small.
+- Simplicity is important.
+- Delayed updates are acceptable.
+
+### Choose Long Polling When
+
+- Updates are occasional.
+- Ordinary HTTP compatibility matters.
+- Continuous streaming may not be supported.
+- Reconnect-per-event overhead is acceptable.
+
+### Choose SSE When
+
+- Updates primarily flow from server to browser.
+- Text events are sufficient.
+- Browser-managed reconnection is valuable.
+- A full bidirectional channel is unnecessary.
+
+### Choose WebSockets When
+
+- Both client and server frequently send updates.
+- Low latency matters.
+- Communication is interactive.
+- Binary or application-specific frames are useful.
+- Persistent bidirectional communication justifies additional complexity.
+
+## Application Mapping
+
+| Application | Suitable Technology |
+|---|---|
+| Chat Application | WebSockets |
+| Collaborative Editing | WebSockets |
+| Multiplayer Game | WebSockets or a suitable real-time game transport |
+| Live Build Status | SSE |
+| Notification Dashboard | SSE or Long Polling |
+| Occasional Order Status | Long Polling or SSE |
+| Periodic Background Check | Short Polling |
+| Live Sports Scores | SSE |
+| Cursor Synchronization | WebSockets |
+
+## Architect Rule
+
+Choose the simplest mechanism that satisfies the actual product requirements.
+
+---
+
+# 19. Horizontal Scaling of WebSockets
+
+WebSockets are more difficult to scale horizontally than stateless HTTP.
+
+## Stateless HTTP Scaling
+
+    Clients
+       |
+       v
+    Load Balancer
+       |
+       +--------+--------+
+       |        |        |
+       v        v        v
+      S1       S2       S3
+
+A new stateless request can generally be sent to any healthy server.
+
+The server processes the request and returns a response.
+
+The next request can be handled elsewhere.
+
+## WebSocket Scaling
+
+A WebSocket connection remains associated with one connection-owning server.
+
+    Alice ===== Server 1
+
+    Bob ======= Server 2
+
+    Carol ===== Server 3
+
+Each server owns its active sockets.
+
+## Main Problem
+
+Alice wants to send a message to Bob.
+
+Alice is connected to Server 1.
+
+Bob is connected to Server 2.
+
+How does Server 1 deliver the message to Bob?
+
+Server 1 cannot directly access the socket stored in Server 2's process.
+
+## Solution
+
+Introduce:
+
+- Connection registry.
+- Shared routing service.
+- Pub/sub or message broker.
+- Independent application services.
+- Durable recovery state where required.
+
+## High-Level Scaled Architecture
+
+    Alice                          Bob
+       |                            |
+       v                            v
+    WebSocket S1                WebSocket S2
+       |                            ^
+       |                            |
+       +------ Messaging Layer -----+
+                    |
+                    v
+              Business Services
+
+The shared messaging layer routes events to the correct connection server.
+
+## Core Design Challenge
+
+Horizontal WebSocket scaling is both:
+
+1. A connection capacity problem.
+2. A distributed message-routing problem.
+
+---
+
+# 20. Sticky Sessions
+
+A persistent socket remains attached to the server that accepted the connection.
+
+This creates connection ownership.
+
+## Example
+
+    Alice --> WebSocket Server 1
+
+    Bob ----> WebSocket Server 2
+
+    Carol --> WebSocket Server 3
+
+Alice's existing socket cannot automatically move to Server 2.
+
+## Load Balancer Stickiness
+
+Sticky sessions at a load balancer may also route subsequent related requests to the same backend using cookies or other identifiers.
+
+This is different from the inherent ownership of an established socket.
+
+A scaled design does not necessarily need reconnections to return to the same server if it can restore the required state from shared infrastructure.
+
+## Problems
+
+### Server Failure
+
+If Server 1 crashes, every socket it owns disconnects.
+
+Clients must reconnect.
+
+### Uneven Load
+
+Some servers may contain many active users.
+
+Others may contain mostly idle users.
+
+### Deployment Challenges
+
+Restarting a connection server can disconnect a large population.
+
+### Scaling Challenges
+
+Adding a new server does not automatically move existing persistent sockets.
+
+New connections can be distributed to the new server, while existing ones remain where they are.
+
+## Solutions
+
+- Separate application logic from connection ownership.
+- Store durable state independently.
+- Use shared connection routing.
+- Gracefully drain servers before maintenance.
+- Direct new connections away from overloaded servers.
+- Support reconnect and catch-up.
+
+## Important Principle
+
+Socket ownership is stateful.
+
+Application state should not become unnecessarily dependent on a particular socket-owning server.
+
+---
+
+# 21. Connection Servers
+
+A connection server is specialized infrastructure responsible for maintaining persistent client connections.
+
+It is also called a connection gateway or connection terminator.
+
+## Responsibilities
+
+- Accept WebSocket connections.
+- Authenticate clients.
+- Maintain local socket handles.
+- Process heartbeats.
+- Send outgoing messages.
+- Receive incoming messages.
+- Detect disconnections.
+- Update connection ownership.
+- Enforce resource limits.
+- Apply per-connection backpressure.
+
+## What Should Not Be Tightly Coupled
+
+Connection servers should not become the only place that stores:
+
+- Chat history.
+- Account information.
+- Group membership.
+- Durable application state.
+- Payment or other business logic.
+- Recovery history.
+
+These concerns should be handled by appropriate application services and durable stores.
+
+## Architecture
+
+    Clients
+       |
+       v
+    Load Balancer
+       |
+       v
+    Connection Server Fleet
+       |
+       v
+    Message Routing Layer
+       |
+       v
+    Business Services
+       |
+       v
+    Durable Storage
+
+## Advantages
+
+Connection servers and application services can scale independently.
+
+For example:
+
+Connection servers scale based on:
+
+- Concurrent connections.
+- Socket memory.
+- Network throughput.
+
+Message services scale based on:
+
+- Messages processed per second.
+- Database writes.
+- Business processing cost.
+
+## Important Principle
+
+Separate connection density from application processing capacity.
+
+---
+
+# 22. Connection Registry
+
+A connection registry tracks which connection server currently owns each active client session.
+
+## Problem
+
+Suppose Bob is connected somewhere within a fleet of 1,000 WebSocket servers.
+
+The system needs to locate his active connection without checking every server.
+
+## Solution
+
+Maintain shared or discoverable routing state.
+
+## Example
+
+| User ID | Device ID | Connection Server |
+|---|---|---|
+| Alice | Phone | WS-1 |
+| Bob | Phone | WS-5 |
+| Bob | Desktop | WS-8 |
+| Carol | Web | WS-3 |
+
+A user can have multiple active connections.
+
+Therefore, the registry should support one-to-many mappings.
+
+## Illustrative Registry Record
+
+    {
+        "userId": "Bob",
+        "deviceId": "Phone",
+        "connectionId": "CON-123",
+        "serverId": "WS-5",
+        "lastHeartbeat": 1730000000,
+        "connectionVersion": 7
+    }
+
+## Registration Flow
+
+When Bob connects:
+
+1. The load balancer selects WS-5.
+2. WS-5 authenticates Bob.
+3. WS-5 creates a local socket entry.
+4. Shared registry state is updated.
+5. Other services can locate WS-5.
+
+## Disconnect Flow
+
+When Bob disconnects:
+
+1. WS-5 removes the socket.
+2. Registry ownership is removed or expired.
+3. Presence state is reevaluated.
+
+## Stale Registry Problem
+
+Bob disconnects from WS-5 and reconnects to WS-8.
+
+The registry may temporarily contain:
+
+    Bob --> WS-5
+
+A message may be routed to the wrong server.
+
+## Solutions
+
+- Expiring registry entries.
+- Heartbeat-based renewal.
+- Connection generation or version identifiers.
+- Conditional deletion.
+- Route lookup retries.
+- Durable catch-up where necessary.
+
+## Connection Version Example
+
+    Bob's old connection:
+
+    Server = WS-5
+    Version = 7
+
+    Bob's new connection:
+
+    Server = WS-8
+    Version = 8
+
+If WS-5 later tries to delete Bob's registry entry, it should not delete version 8.
+
+Conditional updates prevent delayed cleanup from removing the new active connection.
+
+## Technology Options
+
+Possible registry implementations:
+
+- Redis.
+- Distributed key-value stores.
+- Service-specific routing databases.
+- In-memory routing with distributed coordination.
+
+The registry is a routing optimization, not automatically the authoritative source of durable message delivery.
+
+---
+
+# 23. Cross-Server Message Routing
+
+Cross-server routing enables users connected to different servers to communicate.
+
+## Example
+
+    Alice --> WS-1
+
+    Bob ----> WS-2
+
+Alice sends a message to Bob.
+
+## Step-by-Step Flow
+
+1. Alice sends a message over her WebSocket.
+2. WS-1 receives the message.
+3. The message service validates the operation.
+4. The message is persisted if durability is required.
+5. The routing layer looks up Bob's active sessions.
+6. The event is forwarded to WS-2.
+7. WS-2 locates Bob's local socket.
+8. WS-2 sends the event to Bob.
+9. Bob acknowledges it when required.
+
+## Architecture
+
+    Alice
+       |
+       v
+    WS-1
+       |
+       v
+    Message Service
+       |
+       v
+    Routing Layer
+       |
+       v
+    WS-2
+       |
+       v
+    Bob
+
+## Two Common Routing Models
+
+### Direct Routing
+
+The sender-side service looks up the destination server and sends the event directly to it.
+
+    Router --> Registry --> Destination Server
+
+Advantages:
+
+- Targeted routing.
+- Avoids unnecessary network broadcasts.
+
+Challenges:
+
+- Stale registry state.
+- Retry handling.
+- Server unavailability.
+
+### Publish/Subscribe Routing
+
+Events are published to a channel.
+
+Interested connection servers receive the event.
+
+    Publisher --> Channel --> Subscribers
+
+Advantages:
+
+- Loose coupling.
+- Natural event distribution.
+- Supports multiple interested servers.
+
+Challenges:
+
+- Subscription management.
+- Broker availability.
+- Delivery guarantees depend on the messaging mechanism.
+
+---
+
+# 24. Redis Pub/Sub
+
+Redis Pub/Sub is one possible low-latency communication layer between WebSocket servers.
+
+## What Is Pub/Sub?
+
+Pub/Sub stands for Publish/Subscribe.
+
+A publisher sends an event to a channel.
+
+Subscribers listening to that channel receive the event.
+
+The publisher does not need to communicate directly with every subscriber.
+
+## Basic Architecture
+
+    Publisher
+        |
+        v
+    Redis Channel
+        |
+        +---------+---------+
+        |         |         |
+        v         v         v
+    Subscriber Subscriber Subscriber
+
+## WebSocket Example
+
+Alice is connected to WS-1.
+
+Bob is connected to WS-2.
+
+WS-2 subscribes to a Redis channel associated with Bob.
+
+    Channel: user:Bob
+
+Alice sends Bob a message.
+
+WS-1 or the message-routing service publishes the event.
+
+    PUBLISH user:Bob "Hello Bob"
+
+Redis delivers the event to subscribed servers.
+
+WS-2 receives the event and forwards it to Bob.
+
+## Complete Flow
+
+    Alice
+       |
+       v
+    WebSocket Server 1
+       |
+       | Publish Event
+       v
+    Redis Pub/Sub
+       |
+       | Channel: user:Bob
+       v
+    WebSocket Server 2
+       |
+       v
+    Bob
+
+## Redis Commands
+
+Subscriber:
+
+    SUBSCRIBE user:Bob
+
+Publisher:
+
+    PUBLISH user:Bob "Hello Bob"
+
+When a server is no longer interested in a channel:
+
+    UNSUBSCRIBE user:Bob
+
+## Multi-Device Routing
+
+Bob has a phone and desktop.
+
+    Bob Phone ---- WS-2
+
+    Bob Desktop -- WS-3
+
+Both servers can subscribe to a channel associated with Bob.
+
+    user:Bob
+
+Publishing an event to that channel can deliver it to both connection owners.
+
+Authorization and device-specific routing rules still need to be enforced.
+
+## Channel Design Options
+
+### Per-User Channels
+
+    user:Alice
+    user:Bob
+    user:Carol
+
+Benefits:
+
+- Targeted event delivery.
+
+Challenges:
+
+- Large subscription population.
+- Frequent subscription changes during reconnects.
+
+### Per-Server Channels
+
+    server:WS-1
+    server:WS-2
+    server:WS-3
+
+The connection registry identifies the destination server.
+
+The event includes the target user or connection.
+
+Benefits:
+
+- Fewer channel subscriptions.
+
+Challenges:
+
+- Requires accurate routing registry state.
+
+### Per-Room Channels
+
+    room:100
+    room:200
+
+Suitable for:
+
+- Collaboration rooms.
+- Chat groups.
+- Multiplayer sessions.
+
+## Redis Pub/Sub Limitation
+
+Redis Pub/Sub does not automatically persist messages for disconnected subscribers.
+
+If WS-2 is unavailable when an event is published, it may never receive that event.
+
+This is an at-most-once delivery model.
+
+## Important Distinction
+
+    Redis Pub/Sub = Live event distribution.
+
+    Durable Database = Recoverable application state.
+
+If a chat message must survive disconnection, persist it independently or use appropriate durable messaging infrastructure.
+
+## When Redis Pub/Sub Is Useful
+
+- Typing indicators.
+- Cursor movements.
+- Presence updates.
+- Live notifications with independent recovery.
+- Low-latency cross-server communication.
+
+---
+
+# 25. RabbitMQ and Kafka Integration
+
+Redis Pub/Sub is suitable for many live routing workloads.
+
+However, some applications require:
+
+- Durable event processing.
+- Retry.
+- Replay.
+- Consumer acknowledgements.
+- Processing backlogs.
+- More sophisticated routing.
+
+Message brokers such as RabbitMQ and Apache Kafka may help.
+
+## 25.1 RabbitMQ
+
+RabbitMQ commonly uses exchanges, queues, routing rules, and consumers.
+
+## Architecture
+
+    Producer
+       |
+       v
+    Exchange
+       |
+       v
+      Queue
+       |
+       v
+    Consumer
+
+A WebSocket routing service can publish events using routing keys.
+
+Consumers process the events and forward relevant updates to connection servers.
+
+Depending on configuration, RabbitMQ can support:
+
+- Durable queues.
+- Persistent messages.
+- Consumer acknowledgements.
+- Redelivery.
+- Dead-letter handling.
+- Flexible routing.
+
+These guarantees depend on the queue type, publisher confirmation, persistence, and acknowledgement configuration.
+
+## 25.2 Apache Kafka
+
+Kafka is a distributed event-streaming platform.
+
+It stores events in partitioned logs.
+
+Consumers can read events and maintain processing positions.
+
+## Kafka Components
+
+- Producer.
+- Topic.
+- Partition.
+- Broker.
+- Consumer.
+- Consumer Group.
+- Offset.
+
+## Basic Architecture
+
+    Producer
+       |
+       v
+    Kafka Topic
+       |
+       +------------------+
+       |                  |
+       v                  v
+    Partition 0        Partition 1
+       |                  |
+       v                  v
+    Consumer 1         Consumer 2
+
+## Kafka Integration With WebSockets
+
+Consider a chat application.
+
+    Alice
+       |
+       v
+    WebSocket Server
+       |
+       v
+    Message Service
+       |
+       v
+    Durable Message Store
+       |
+       v
+    Kafka Topic
+       |
+       v
+    Routing Consumers
+       |
+       v
+    Connection Registry
+       |
+       v
+    Destination WebSocket Server
+       |
+       v
+    Bob
+
+To avoid losing events between the database write and Kafka publication, a design may use a transactional outbox or another reliable publication mechanism.
+
+## Role of Producer
+
+The Message Service acts as a producer.
+
+It publishes an event such as:
+
+    {
+        "eventType": "MESSAGE_CREATED",
+        "messageId": "M101",
+        "recipientId": "Bob",
+        "conversationId": "C100"
+    }
+
+## Role of Topic
+
+A topic groups related events.
+
+Examples:
+
+    chat-events
+    notification-events
+    presence-events
+    delivery-receipts
+
+## Role of Partition
+
+Partitions divide a topic into independently processed logs.
+
+For example:
+
+    partitionKey = conversationId
+
+Events with the same key normally go to the same partition under a consistent partitioning configuration.
+
+This can support conversation-specific processing order.
+
+## Role of Consumer
+
+A routing consumer reads events from Kafka.
+
+It determines which WebSocket server owns the destination connection.
+
+It then forwards the event to that server.
+
+## Consumer Group
+
+Multiple routing consumers can share work using a consumer group.
+
+Within a consumer group, each partition is assigned to at most one active consumer at a time.
+
+## Important WebSocket Routing Problem
+
+Suppose every WebSocket server joins the same Kafka consumer group.
+
+A message for Bob may be consumed by WS-1 even though Bob is connected to WS-2.
+
+Kafka partition assignment does not automatically match live socket ownership.
+
+Therefore, a separate routing step is still necessary unless the architecture explicitly coordinates those assignments.
+
+## Correct Mental Model
+
+    Kafka distributes processing work.
+
+    Connection Registry identifies socket ownership.
+
+    WebSocket Server delivers to the client.
+
+These components solve different problems.
+
+## Redis vs RabbitMQ vs Kafka
+
+| Feature | Redis Pub/Sub | RabbitMQ | Kafka |
+|---|---|---|---|
+| Main Purpose | Live event distribution | Message routing and queuing | Durable event streaming |
+| Persistence | Not in basic Pub/Sub | Configurable | Retained log |
+| Replay | Not available in basic Pub/Sub | More limited and model-dependent | Supported within retention |
+| Acknowledgements | No subscriber processing ACK | Supported | Consumer offsets and processing policies |
+| Ordering | Channel and connection behavior | Queue-dependent | Within a partition |
+| Architecture Cost | Relatively simple | Moderate | Moderate to high |
+| Common Use | Ephemeral routing | Reliable asynchronous work | High-throughput event pipelines |
+
+## When to Choose Each
+
+Redis Pub/Sub:
+
+- Live presence.
+- Typing indicators.
+- Transient events.
+- Routing with independent durable recovery.
+
+RabbitMQ:
+
+- Asynchronous tasks.
+- Flexible message routing.
+- Broker-managed delivery and acknowledgements.
+
+Kafka:
+
+- Durable high-throughput event processing.
+- Replay.
+- Multiple independent consumer groups.
+- Large-scale event-driven systems.
+
+## Important Principle
+
+Do not add Kafka simply because the system uses WebSockets.
+
+Choose a broker based on actual persistence, routing, replay, and throughput requirements.
+
+---
+
+# 26. WebSocket Load Balancing
+
+Traditional load balancers distribute requests across servers.
+
+For WebSockets, load balancing mainly determines where new persistent connections are established.
+
+## Basic Architecture
+
+    Clients
+       |
+       v
+    Load Balancer
+       |
+       +--------+--------+
+       |        |        |
+       v        v        v
+     WS-1     WS-2     WS-3
+
+## Common Load Balancing Strategies
+
+- Round Robin.
+- Least Connections.
+- Weighted Round Robin.
+- Resource-aware balancing.
+- Throughput-aware balancing.
+
+## Why Connection Count Is Not Enough
+
+Consider two servers:
+
+| Metric | Server 1 | Server 2 |
+|---|---:|---:|
+| Connections | 5,000 | 500 |
+| Messages per User/Second | 0.01 | 20 |
+| Messages per Second | 50 | 10,000 |
+
+Server 2 has fewer connections but considerably more message-processing work.
+
+## Calculation
+
+Server 1:
+
+    5,000 × 0.01 = 50 messages/second
+
+Server 2:
+
+    500 × 20 = 10,000 messages/second
+
+Server 2 may be much hotter in terms of CPU and network traffic.
+
+## Better Load Metrics
+
+- Concurrent sockets.
+- Messages per second.
+- CPU utilization.
+- Memory utilization.
+- Outbound bandwidth.
+- Inbound bandwidth.
+- Per-connection buffer usage.
+- Queue depth.
+- Message-processing latency.
+
+## New Connections vs Existing Connections
+
+Adding a new server can reduce the load created by future connections.
+
+It does not automatically redistribute existing sockets.
+
+To move existing clients, the system may need a controlled drain-and-reconnect process.
+
+## Graceful Server Draining
+
+During deployment:
+
+1. Mark the server as draining.
+2. Stop assigning new connections.
+3. Allow existing connections to finish or reconnect gradually.
+4. Update connection ownership.
+5. Preserve missed-event recovery.
+6. Shut down the server.
+
+This reduces mass disconnection during deployments.
+
+---
+
+# 27. Capacity Estimation
+
+Real-time communication systems must calculate both connection capacity and message-processing capacity.
+
+## 27.1 Connection Memory
+
+Assume:
+
+    Concurrent connections = 1,000,000
+
+    Application memory per connection = 10 KB
+
+Total application-level connection memory:
+
+    1,000,000 × 10 KB
+
+    = 10 GB
+
+This excludes operating-system buffers, TLS state, runtime overhead, and other resources.
+
+## 27.2 Number of Connection Servers
+
+Assume load testing shows that one server can safely maintain:
+
+    50,000 concurrent connections
+
+For one million concurrent connections:
+
+    1,000,000 / 50,000
+
+    = 20 servers
+
+This is the idealized minimum based only on connection count.
+
+A production deployment would require additional capacity for:
+
+- Failures.
+- Traffic bursts.
+- Deployments.
+- Reconnection storms.
+- Uneven connection activity.
+
+The 50,000-connection assumption must be measured for the actual runtime and workload.
+
+## 27.3 Message Throughput
+
+Assume:
+
+    Concurrent users = 1,000,000
+
+    Average message rate = 0.1 messages/second/user
+
+Total message rate:
+
+    1,000,000 × 0.1
+
+    = 100,000 messages/second
+
+This does not include additional fan-out or acknowledgement events.
+
+## 27.4 Network Bandwidth
+
+Assume:
+
+    Messages per second = 100,000
+
+    Average payload size = 500 bytes
+
+Payload throughput:
+
+    100,000 × 500
+
+    = 50,000,000 bytes/second
+
+    = 50 MB/second
+
+    = 400 Mbps
+
+Actual traffic will be greater after considering:
+
+- WebSocket framing.
+- Transport headers.
+- Encryption overhead.
+- Fan-out.
+- Acknowledgements.
+- Heartbeats.
+- Retries.
+
+## 27.5 Heartbeat Throughput
+
+Assume:
+
+    Active device sessions = 1,000,000
+
+    Heartbeat interval = 30 seconds
+
+Heartbeats per second:
+
+    1,000,000 / 30
+
+    = approximately 33,333 heartbeats/second
+
+At 100 million sessions:
+
+    100,000,000 / 30
+
+    = approximately 3.33 million heartbeats/second
+
+This demonstrates why heartbeat processing becomes a major scaling problem.
+
+## Key Capacity Dimensions
+
+- Concurrent sessions.
+- Memory per connection.
+- Message rate.
+- Fan-out multiplier.
+- Heartbeat frequency.
+- Reconnection frequency.
+- Bandwidth.
+- Recovery throughput.
+
+Do not calculate capacity using registered user count alone.
+
+---
+
+# 28. Presence Systems
+
+A presence system determines and exposes the apparent availability or activity of a user.
+
+## Examples
+
+- Online.
+- Offline.
+- Away.
+- Busy.
+- Invisible.
+- In Game.
+- Last Seen.
+- Recently Active.
+
+Presence is commonly used in:
+
+- WhatsApp.
+- Slack.
+- Discord.
+- Microsoft Teams.
+- Steam.
+- Multiplayer games.
+- Collaboration applications.
+
+## Why Presence Is Difficult
+
+Presence appears simple from the UI.
+
+However, a green online indicator may depend on:
+
+- Active network connections.
+- Last heartbeat.
+- Recent human activity.
+- Device status.
+- Application foreground or background state.
+- Mobile operating-system behavior.
+- User privacy preferences.
+- Multiple connected devices.
+
+## Presence Is an Inference
+
+The system cannot always know whether a user is genuinely active.
+
+It can only infer status from available signals.
+
+## Example
+
+Alice opens a messaging application and leaves her laptop running.
+
+Her WebSocket remains connected.
+
+However, Alice has not interacted with the application for two hours.
+
+Should Alice appear online or away?
+
+The answer depends on the product's presence policy.
+
+## Important Distinctions
+
+    Connected != Actively Using Application
+
+    Disconnected != Intentionally Offline
+
+    Technically Online != Publicly Visible Online
+
+Presence is both a technical and product-design problem.
+
+---
+
+# 29. Heartbeat-Based Presence
+
+Heartbeats help determine whether client sessions remain reachable.
+
+## Basic Mechanism
+
+The client periodically sends a heartbeat.
+
+The server records the last observed timestamp.
+
+If no recent heartbeat exists, the session becomes stale or offline.
+
+## Illustrative Configuration
+
+From the course:
+
+    Heartbeat Interval = 30 seconds
+
+    Offline Threshold = 90 seconds
+
+These values are examples, not universal production settings.
+
+## Example Timeline
+
+    10:00:00 --> User Heartbeat
+
+    10:00:30 --> User Heartbeat
+
+    10:01:00 --> User Heartbeat
+
+    10:01:30 --> Missing
+
+    10:02:00 --> Missing
+
+    10:02:30 --> Offline Threshold Reached
+
+At 10:02:30, 90 seconds have passed since the last observed heartbeat.
+
+The session can be marked offline according to the configured policy.
+
+## Presence Calculation
+
+    if currentTime - lastHeartbeat >= offlineThreshold:
+
+        sessionStatus = OFFLINE
+
+    else:
+
+        sessionStatus = ONLINE
+
+This is a simplified liveness calculation.
+
+Human activity and privacy must be evaluated separately.
+
+## Heartbeat Processing Architecture
+
+    Client
+       |
+       | Heartbeat
+       v
+    Connection Server
+       |
+       v
+    Session Presence Store
+       |
+       v
+    Presence Aggregation Service
+       |
+       v
+    User Presence
+
+## Why Short Heartbeats Are Expensive
+
+For one million sessions:
+
+    Every 30 seconds:
+
+    approximately 33,333 heartbeats/second
+
+If each heartbeat causes a separate database write, that database receives substantial continuous write traffic.
+
+At large scale, the system should avoid treating every heartbeat as a durable business transaction.
+
+## Possible Optimization
+
+- Store recent heartbeat information in memory.
+- Batch updates.
+- Use expiring keys.
+- Group expiration processing.
+- Treat ordinary application messages as liveness evidence.
+- Persist only meaningful status transitions when appropriate.
+
+---
+
+# 30. Presence State Management
+
+A richer presence model distinguishes connectivity from human activity.
+
+## Possible States
+
+### Online
+
+At least one device session is considered reachable.
+
+### Active
+
+The user has recently interacted with the application.
+
+### Away
+
+The user remains connected but has not interacted recently.
+
+### Offline
+
+No device session currently satisfies the reachability policy.
+
+### Busy
+
+A product-specific or user-selected status.
+
+### Invisible
+
+The user may be technically connected but chooses not to expose normal presence.
+
+### In Game
+
+A product-specific activity state used by gaming applications.
+
+## Presence State Example
+
+    {
+        "userId": "Alice",
+        "connectionStatus": "ONLINE",
+        "activityStatus": "AWAY",
+        "visibilityMode": "VISIBLE",
+        "lastActivity": 1730000000,
+        "lastHeartbeat": 1730000030
+    }
+
+## State Layers
+
+### Session Liveness
+
+Answers:
+
+Is this device session reachable?
+
+### User Activity
+
+Answers:
+
+Has the user recently interacted with the application?
+
+### User Preference
+
+Answers:
+
+Has the user selected busy, invisible, or another custom status?
+
+### Visible Presence
+
+Answers:
+
+What is this particular viewer authorized to see?
+
+These layers should be modeled separately.
+
+## Presence Flapping
+
+Presence flapping occurs when a user's status repeatedly switches:
+
+    ONLINE
+    OFFLINE
+    ONLINE
+    OFFLINE
+
+This may happen because of:
+
+- Poor network connectivity.
+- Aggressive timeouts.
+- Mobile application suspension.
+- Repeated network switching.
+
+## Solutions
+
+- Timeout grace periods.
+- Multiple missed-heartbeat tolerance.
+- Adaptive heartbeat intervals.
+- Debouncing status changes.
+- Coalescing presence notifications.
+
+The system should avoid exposing every temporary network fluctuation as a human availability change.
+
+---
+
+# 31. Multi-Device Presence
+
+Modern users access applications from multiple devices.
+
+Example:
+
+    Alice
+       |
+       +----------+----------+
+       |          |          |
+       v          v          v
+     Phone      Laptop      Web
+
+Each device may have an independent connection.
+
+## Problem
+
+Alice's phone disconnects.
+
+Her laptop remains connected.
+
+Should Alice appear offline?
+
+Usually, no.
+
+## Session-Level Presence
+
+| Device | Status |
+|---|---|
+| Phone | Offline |
+| Laptop | Online |
+| Web | Offline |
+
+## User-Level Aggregation
+
+A common product policy is:
+
+    User is online if at least one authorized session is online.
+
+## Example
+
+    Phone Offline
+          +
+    Laptop Online
+          +
+    Web Offline
+          =
+    User Online
+
+## Aggregation Logic
+
+Conceptual pseudocode:
+
+    boolean isUserOnline(List<DeviceSession> sessions) {
+
+        for (DeviceSession session : sessions) {
+
+            if (session.isOnline()) {
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+## Multi-Device Architecture
+
+    Phone Session ------+
+                        |
+    Desktop Session ----+----> Presence Aggregation
+                        |              |
+    Web Session --------+              v
+                                   User Presence
+
+## Important State Management
+
+Track each session independently.
+
+A record may contain:
+
+- User ID.
+- Device ID.
+- Connection ID.
+- Last heartbeat.
+- Last activity.
+- Expiration timestamp.
+- Session status.
+
+## Common Bug
+
+A phone disconnects and the system executes:
+
+    user.status = OFFLINE
+
+This incorrectly ignores other active sessions.
+
+The system should instead remove or expire the phone session and recompute the aggregated user presence.
+
+## Race Condition
+
+A user may reconnect before the previous connection cleanup finishes.
+
+An old disconnect event must not overwrite a newer active session.
+
+Independent connection IDs, version checks, and conditional updates help prevent this.
+
+---
+
+# 32. Distributed Presence Architecture
+
+At large scale, presence becomes a distributed soft-state system.
+
+## High-Level Architecture
+
+    Clients
+       |
+       | Heartbeats and Activity
+       v
+    Connection Server Fleet
+       |
+       v
+    Distributed Session State
+       |
+       v
+    Presence Aggregation Service
+       |
+       v
+    User Presence Store
+       |
+       v
+    Privacy and Visibility Service
+       |
+       v
+    Pub/Sub or Event Broker
+       |
+       v
+    Interested Viewers
+
+## Step-by-Step Flow
+
+### Step 1: Client Activity
+
+A client sends:
+
+- Heartbeat.
+- Chat message.
+- Cursor update.
+- User interaction event.
+
+### Step 2: Session State Update
+
+The connection server updates the session's latest liveness or activity information.
+
+### Step 3: Session Aggregation
+
+The presence service combines relevant device sessions.
+
+### Step 4: Derive User Status
+
+The system calculates:
+
+    ONLINE / OFFLINE / AWAY / OTHER STATUS
+
+### Step 5: Apply Privacy Rules
+
+The system checks whether a viewer is authorized to see that presence.
+
+### Step 6: Publish Presence Update
+
+The event is sent to interested and authorized viewers.
+
+### Step 7: UI Update
+
+Viewer applications update the visible presence indicator.
+
+## Presence Is Soft State
+
+Soft state can expire and be reconstructed from fresh observations.
+
+If a presence cache is lost, active clients can establish new heartbeat evidence.
+
+This is different from durable chat messages, which cannot safely disappear just because a server restarts.
+
+## Durable Presence Data
+
+Some information may require persistence:
+
+- Last-seen timestamps.
+- User-selected status.
+- Privacy preferences.
+- Device registration.
+
+Not every individual heartbeat needs permanent storage.
+
+---
+
+# 33. Presence Scaling Strategies
+
+The course describes approximate scale tiers.
+
+These are design guidelines, not universal capacity limits.
+
+## 33.1 Small-Scale Presence System
+
+Illustrative scale:
+
+    Fewer than approximately 10,000 users
+
+Architecture:
+
+    Client
+       |
+       v
+    Application Server
+       |
+       v
+    Database
+
+A simple heartbeat model may be sufficient.
+
+Example record:
+
+| User ID | Last Heartbeat | Status |
+|---|---|---|
+| Alice | 10:00:30 | Online |
+| Bob | 09:58:00 | Offline |
+
+## Advantages
+
+- Easy implementation.
+- Low infrastructure complexity.
+- Simple debugging.
+
+## Limitations
+
+- Frequent database updates.
+- Expiration queries.
+- Potential write contention as volume grows.
+
+## 33.2 Medium-Scale Presence System
+
+Illustrative scale:
+
+    Up to approximately 100,000 users
+
+Possible architecture:
+
+    Clients
+       |
+       v
+    Connection Servers
+       |
+       v
+    In-Memory Presence Store
+       |
+       v
+    Batched Persistence
+
+Possible technologies:
+
+- Redis.
+- In-process caches.
+- Distributed in-memory stores.
+
+## Redis TTL Example
+
+A device heartbeat refreshes an expiring key.
+
+    SET presence:Alice:Phone online EX 90
+
+Another heartbeat refreshes the expiration.
+
+    EXPIRE presence:Alice:Phone 90
+
+If no heartbeat arrives, the key expires.
+
+The system can consider that session stale.
+
+## Important Limitation
+
+Redis key expiration should not be treated as an automatically reliable event-notification mechanism.
+
+User-level presence may need explicit expiry processing, scheduled reevaluation, or another reliable status-transition mechanism.
+
+## 33.3 Massive-Scale Presence System
+
+At millions or hundreds of millions of users:
+
+- Distribute session state.
+- Partition by user or session.
+- Process heartbeat updates efficiently.
+- Use regional services.
+- Aggregate device state.
+- Batch expiration processing.
+- Limit unnecessary presence fan-out.
+- Accept eventual consistency where appropriate.
+
+## Architecture
+
+    Global Clients
+          |
+          v
+    Regional Connection Servers
+          |
+          v
+    Regional Presence Services
+          |
+          v
+    Distributed Presence State
+          |
+          v
+    Privacy-Aware Event Distribution
+
+## Heartbeat Batching
+
+Instead of writing every heartbeat individually to a remote database, connection servers may collect updates and process them in batches.
+
+Example:
+
+    Heartbeats Received:
+
+    Alice
+    Bob
+    Carol
+    David
+
+    Process as one batch where possible.
+
+This reduces:
+
+- Remote calls.
+- Database overhead.
+- Network traffic.
+- Per-operation processing costs.
+
+## Time Buckets
+
+Time buckets group sessions by their approximate expiration deadlines.
+
+Example:
+
+    Bucket 10:01:00:
+        Session A
+        Session B
+
+    Bucket 10:01:10:
+        Session C
+        Session D
+
+The expiration worker processes the appropriate bucket rather than scanning every session continuously.
+
+Before marking a session offline, it must verify that the session has not received a newer heartbeat.
+
+## Presence Fan-out Optimization
+
+Presence changes may need to reach many viewers.
+
+Potential strategies:
+
+- Subscribe only to visible contacts.
+- Subscribe only to currently viewed rooms.
+- Coalesce rapid updates.
+- Send snapshots when a user opens a workspace.
+- Batch updates.
+- Apply privacy filtering before publication.
+- Reduce refresh frequency under overload.
+
+A heartbeat does not need to become a visible presence event unless a meaningful state change occurs.
+
+---
+
+# 34. Eventual Consistency and Graceful Degradation
+
+Presence does not usually require strong consistency across every server at every moment.
+
+## Eventual Consistency
+
+Different servers may temporarily disagree about a user's status.
+
+Example:
+
+    Region A: Alice ONLINE
+
+    Region B: Alice OFFLINE
+
+After synchronization:
+
+    Region A: Alice ONLINE
+
+    Region B: Alice ONLINE
+
+The views eventually converge.
+
+## Why Eventual Consistency Is Acceptable
+
+A green presence indicator being delayed by a few seconds is often less harmful than:
+
+- Overloading the database.
+- Increasing chat latency.
+- Generating excessive network traffic.
+- Causing service outages.
+
+## Important Distinction
+
+Eventual consistency may be appropriate for presence.
+
+It does not mean every type of application data can tolerate the same inconsistency.
+
+For example:
+
+- Presence freshness may be flexible.
+- Chat messages may require durable acceptance.
+- Membership and authorization changes may need stricter handling.
+- Privacy policy changes must not be casually ignored because caches are stale.
+
+## Graceful Degradation
+
+Graceful degradation means intentionally reducing non-critical functionality or precision to preserve core system stability.
+
+## Example
+
+Normal operation:
+
+    Presence updates propagated immediately.
+
+High-load operation:
+
+    Presence updates batched for a few seconds.
+
+Extreme overload:
+
+    Show a recent or unknown presence view.
+
+    Continue delivering chat messages.
+
+## Possible Degradation Strategies
+
+- Increase batching windows.
+- Reduce presence update frequency.
+- Coalesce repeated status changes.
+- Limit low-priority fan-out.
+- Defer historical synchronization.
+- Drop obsolete typing or cursor updates.
+- Prioritize durable messages.
+
+## Architect Principle
+
+    Slightly stale presence is better than an unavailable messaging system.
+
+---
+
+# 35. Mobile Presence
+
+Mobile devices have different lifecycle behavior from desktop applications.
+
+## Challenges
+
+- Background execution restrictions.
+- Battery optimization.
+- Application suspension.
+- Network transitions.
+- Intermittent cellular connectivity.
+- Temporary loss of network access.
+
+## Example
+
+Alice is using a messaging application through Wi-Fi.
+
+She leaves home.
+
+The phone switches to cellular.
+
+The existing connection disconnects.
+
+Alice may reconnect within a few seconds.
+
+Marking Alice offline immediately could create unnecessary presence changes.
+
+## Mobile Presence Strategies
+
+- Use appropriate timeout tolerance.
+- Avoid extremely aggressive heartbeat intervals.
+- Reuse application activity as liveness evidence.
+- Adapt to network conditions.
+- Reconnect using backoff.
+- Avoid excessive background processing.
+- Consider application foreground state.
+
+## Push Notification Support
+
+When the application is suspended, it may use platform push-notification services.
+
+Examples:
+
+- Apple Push Notification service.
+- Firebase Cloud Messaging.
+
+## Flow
+
+    Application Suspended
+              |
+              v
+    Persistent Connection Unavailable
+              |
+              v
+    Server Sends Push Notification
+              |
+              v
+    User Opens Notification
+              |
+              v
+    Application Reconnects
+              |
+              v
+    Fresh Activity Evidence
+
+## Important Limitation
+
+Receiving a push notification does not automatically prove that the human is online.
+
+Opening or interacting with the application provides stronger activity evidence.
+
+## Mobile Presence Principle
+
+The system should not confuse normal mobile operating-system behavior with deliberate user inactivity.
+
+---
+
+# 36. Presence Privacy
+
+Presence information reveals behavioral patterns.
+
+Users may not want everyone to know:
+
+- When they are online.
+- When they were last active.
+- Whether they are using an application.
+- Whether they are playing a game.
+- Whether they are available.
+
+## Example
+
+Alice is technically online.
+
+Her privacy preference allows only her contacts to view online status.
+
+    Bob = Authorized Contact
+    Carol = Unauthorized Viewer
+
+Bob may see:
+
+    Alice ONLINE
+
+Carol may see:
+
+    Alice's presence is unavailable
+
+The underlying technical state is the same.
+
+The visible result differs.
+
+## Architecture
+
+    Internal Presence State
+              |
+              v
+    Privacy Policy Evaluation
+              |
+              v
+    Relationship Authorization
+              |
+              v
+    Viewer-Specific Presence
+
+## Privacy Settings Example
+
+    {
+        "userId": "Alice",
+        "onlineVisibility": "CONTACTS_ONLY",
+        "lastSeenVisibility": "NOBODY",
+        "invisibleMode": false
+    }
+
+## Privacy Controls
+
+Possible settings:
+
+- Everyone.
+- Contacts only.
+- Selected contacts.
+- Nobody.
+- Invisible mode.
+
+Actual product policies vary.
+
+## Why Privacy Must Be Applied Before Publishing
+
+Suppose the backend publishes Alice's real status to every connected user.
+
+The client UI then hides it for unauthorized viewers.
+
+This is not sufficient privacy protection.
+
+An unauthorized client may already have received the sensitive data.
+
+## Correct Approach
+
+Perform authorization before sending the event.
+
+## Privacy Cache Challenges
+
+If Alice changes her privacy preference, stale caches could expose information that should now be hidden.
+
+The system needs:
+
+- Appropriate cache invalidation.
+- Subscription reevaluation.
+- Authorization checks.
+- Controlled propagation of privacy changes.
+
+## Key Principle
+
+    Visible Presence = Technical State + Product Rules + Privacy Policy
+
+---
+
+# 37. State Placement
+
+A real-time system contains several different types of state.
+
+The architect must decide where each state belongs.
+
+## 37.1 Connection-Local State
+
+Stored in the connection server.
+
+Examples:
+
+- Socket handle.
+- Immediate send buffer.
+- Connection ID.
+- Local heartbeat tracking.
+- Connection-specific metadata.
+
+This state is tied to the physical connection.
+
+## 37.2 Shared Routing State
+
+Stored in shared or discoverable infrastructure.
+
+Examples:
+
+- User-to-server mapping.
+- Device-to-server mapping.
+- Active connection ownership.
+- Subscription information.
+
+## 37.3 Recovery State
+
+Used to restore missed events.
+
+Examples:
+
+- Last event ID.
+- Sequence number.
+- Stream offset.
+- Replay cursor.
+- Durable event history.
+
+## 37.4 Presence Soft State
+
+Usually time-sensitive and expiring.
+
+Examples:
+
+- Last heartbeat.
+- Session reachability.
+- Recent activity.
+- Derived online status.
+
+## 37.5 Durable Business State
+
+Must survive application and connection failures.
+
+Examples:
+
+- Chat messages.
+- Account information.
+- Group membership.
+- Orders.
+- Documents.
+- Collaboration history.
+- Privacy settings.
+
+## State Placement Matrix
+
+| State | Suggested Location |
+|---|---|
+| Socket Handle | Connection Server Memory |
+| Connection Ownership | Distributed Registry |
+| Heartbeat | In-Memory or Expiring State Store |
+| Durable Messages | Persistent Database or Durable Event Store |
+| User Preferences | Durable Database |
+| Catch-Up Cursor | Client State and Server Recovery Store |
+| Ephemeral Events | Pub/Sub or Bounded Memory |
+| Media Objects | Object Storage |
+
+## Key Principle
+
+A connection server failure should destroy the physical connection, not the entire logical user experience.
+
+---
+
+# 38. Backpressure and Burst Handling
+
+Backpressure is the mechanism used to regulate incoming work when downstream components cannot process it quickly enough.
+
+## Example
+
+A server publishes 1,000 events per second.
+
+A slow client can process only 100 events per second.
+
+The connection buffer grows by approximately:
+
+    1,000 - 100
+
+    = 900 events per second
+
+Without limits, memory usage continues increasing.
+
+## Problem
+
+    Fast Producer
+         |
+         v
+    Growing Buffer
+         |
+         v
+    Slow Consumer
+
+Eventually, the server may run out of memory or become unstable.
+
+## Solutions
+
+- Bounded message buffers.
+- Per-connection queue limits.
+- Rate limiting.
+- Controlled worker concurrency.
+- Event batching.
+- Event coalescing.
+- Priority-based processing.
+- Slow-client disconnection with recovery.
+- Durable replay for important events.
+
+## Reliability-Based Handling
+
+Different events have different consequences if lost.
+
+| Event | Overload Strategy |
+|---|---|
+| Durable Chat Message | Persist and recover |
+| Financial Transaction Event | Preserve required correctness and recovery |
+| Typing Indicator | Drop obsolete updates |
+| Cursor Movement | Keep the latest useful position |
+| Presence Update | Coalesce or delay |
+| Build Progress | Send latest progress snapshot where appropriate |
+
+## Cursor Movement Example
+
+A user generates positions:
+
+    Position 1
+    Position 2
+    Position 3
+    Position 4
+    Position 5
+
+If the receiver is slow, sending all old positions may be unnecessary.
+
+The system can often retain only:
+
+    Position 5
+
+This reduces processing without harming the current visual state.
+
+## Broker Backpressure
+
+When Kafka or RabbitMQ consumers fall behind:
+
+- Consumer lag increases.
+- Queue depth increases.
+- Event delivery becomes slower.
+- Storage and resource usage increase.
+
+The system must monitor these signals and apply scaling or workload regulation.
+
+## Key Principle
+
+Do not allow an unlimited producer rate to overwhelm a slower consumer.
+
+---
+
+# 39. Security
+
+Long-lived connections require explicit security controls.
+
+## Authentication
+
+Verify the identity of the client before establishing an authorized session.
+
+Possible mechanisms include:
+
+- Session cookies.
+- Access tokens.
+- Short-lived connection tokens.
+- Application-specific authentication.
+
+Browser APIs have limitations on custom handshake headers, so authentication mechanisms must fit the chosen client and transport.
+
+## Authorization
+
+Authentication answers:
+
+    Who is this user?
+
+Authorization answers:
+
+    What is this user allowed to do?
+
+An authenticated WebSocket client should not automatically be permitted to:
+
+- Join every room.
+- Read every conversation.
+- Subscribe to every event channel.
+- View every user's presence.
+- Send messages as another user.
+
+## WebSocket Origin Validation
+
+WebSocket servers should validate relevant browser Origin information.
+
+WebSocket security should not rely on assumptions that ordinary browser CORS behavior automatically protects the channel.
+
+Origin validation supplements authentication and authorization.
+
+## Transport Security
+
+Use appropriate encrypted transport.
+
+    HTTP --> HTTPS
+
+    WS --> WSS
+
+SSE and long-poll traffic should also use HTTPS when appropriate.
+
+## Message Validation
+
+Every incoming message should be checked for:
+
+- Valid structure.
+- Supported message type.
+- Authorized sender.
+- Valid destination.
+- Payload size limits.
+- Business-specific permissions.
+
+## Rate Limiting
+
+Control:
+
+- Connection attempts.
+- Reconnection attempts.
+- Messages per second.
+- Subscription creation.
+- Heartbeat traffic.
+- Concurrent connections per account or device.
+
+## Resource Abuse
+
+A malicious or buggy client may establish many persistent connections without sending useful traffic.
+
+Connection admission controls and idle-session policies help protect resources.
+
+## Privacy
+
+Presence and last-seen information must be protected according to applicable visibility rules.
+
+## Operational Logging
+
+Avoid unnecessarily recording:
+
+- Authentication tokens.
+- Sensitive message contents.
+- Private user activity.
+- Hidden presence state.
+- Confidential application payloads.
+
+---
+
+# 40. Failure Scenarios
+
+## Scenario 1: WebSocket Server Crashes
+
+Problem:
+
+Thousands of active connections disappear.
+
+Recovery:
+
+- Detect unhealthy server.
+- Remove it from load balancing.
+- Clients reconnect with backoff and jitter.
+- Expire old connection ownership.
+- Register new connections.
+- Replay missed durable events.
+- Reevaluate presence state.
+
+## Scenario 2: Stale Connection Registry
+
+Problem:
+
+Bob reconnects to WS-3, but the registry still points to WS-1.
+
+Recovery:
+
+- Refresh ownership.
+- Retry lookup.
+- Use connection versions.
+- Prevent stale deletion.
+- Recover missed events.
+
+## Scenario 3: Redis Pub/Sub Failure
+
+Problem:
+
+WebSocket connections remain open, but servers cannot exchange events.
+
+Recovery:
+
+- Detect pub/sub failure.
+- Restore subscriptions.
+- Reconnect to messaging infrastructure.
+- Use durable event recovery where required.
+- Drop obsolete ephemeral events.
+
+Important:
+
+Healthy sockets do not prove healthy cross-server delivery.
+
+## Scenario 4: Kafka Consumer Lag
+
+Problem:
+
+Events accumulate faster than routing consumers process them.
+
+Recovery:
+
+- Measure lag and partition activity.
+- Scale consumers where partition count permits.
+- Identify hot partitions.
+- Optimize downstream routing.
+- Regulate producers if needed.
+
+Adding consumers beyond the available independently assigned partitions does not improve processing parallelism within the same consumer group.
+
+## Scenario 5: Slow Client
+
+Problem:
+
+The client cannot process incoming events quickly enough.
+
+Recovery:
+
+- Limit buffered data.
+- Coalesce obsolete events.
+- Apply backpressure.
+- Disconnect unhealthy slow sessions if necessary.
+- Recover important events using a cursor.
+
+## Scenario 6: Lost WebSocket Event During Disconnect
+
+Problem:
+
+The client does not know whether several events were received.
+
+Recovery:
+
+- Reconnect.
+- Send last confirmed cursor.
+- Replay missing events.
+- Deduplicate previously processed events.
+- Resume live delivery.
+
+## Scenario 7: Missing Heartbeat
+
+Problem:
+
+A healthy mobile user temporarily loses connectivity.
+
+Recovery:
+
+- Apply heartbeat tolerance.
+- Avoid immediate status flapping.
+- Accept new application activity as liveness evidence.
+- Reevaluate session status after timeout.
+
+## Scenario 8: Multi-Device Presence Failure
+
+Problem:
+
+A phone disconnect incorrectly marks the entire user offline.
+
+Recovery:
+
+- Remove the affected session only.
+- Aggregate remaining sessions.
+- Preserve online status if another session is active.
+
+## Scenario 9: Presence Fan-out Overload
+
+Problem:
+
+A status change must reach a large number of viewers.
+
+Recovery:
+
+- Batch updates.
+- Filter interested subscribers.
+- Apply privacy rules.
+- Coalesce rapid changes.
+- Allow bounded freshness degradation.
+
+## Scenario 10: SSE Stream Buffered by Proxy
+
+Problem:
+
+The server continuously writes events, but the browser receives them in large delayed batches.
+
+Recovery:
+
+- Inspect intermediary buffering.
+- Configure streaming behavior.
+- Flush events appropriately.
+- Align timeouts.
+- Measure event-to-client latency.
+
+---
+
+# 41. Monitoring and Observability
+
+Real-time communication systems require end-to-end monitoring.
+
+Server uptime is not enough.
+
+## Connection Metrics
+
+- Active WebSocket connections.
+- Concurrent long-poll requests.
+- Active SSE streams.
+- Connections per server.
+- Connection establishment rate.
+- Connection lifetime.
+- Upgrade failure rate.
+- Disconnect reasons.
+
+## Recovery Metrics
+
+- Reconnection attempts.
+- Successful reconnects.
+- Average reconnection duration.
+- Catch-up event volume.
+- Invalid or expired cursors.
+- Duplicate-event rate.
+- Retry volume.
+
+## Message Metrics
+
+- Messages per second.
+- Messages per connection.
+- End-to-end delivery latency.
+- Acknowledgement latency.
+- Event processing failures.
+- Slow-client queue depth.
+- Dropped ephemeral events.
+
+## Routing Metrics
+
+- Registry lookup latency.
+- Stale ownership mappings.
+- Cross-server routing failures.
+- Routing retries.
+- Event fan-out latency.
+
+## Redis Pub/Sub Metrics
+
+- Subscription count.
+- Publication throughput.
+- Connection failures.
+- Reconnect frequency.
+- Network throughput.
+
+Basic Redis Pub/Sub does not provide durable consumer lag in the same way Kafka does.
+
+## Kafka Metrics
+
+- Consumer lag.
+- Partition throughput.
+- Broker availability.
+- Producer errors.
+- Consumer processing failures.
+- Rebalance frequency.
+- Hot partitions.
+
+## Presence Metrics
+
+- Active sessions.
+- Active users.
+- Heartbeats per second.
+- Heartbeat processing latency.
+- Expiration processing lag.
+- Stale-presence age.
+- Presence flapping rate.
+- Multi-device aggregation failures.
+- Presence fan-out latency.
+- Privacy authorization failures.
+
+## Infrastructure Metrics
+
+- CPU utilization.
+- Memory utilization.
+- File-descriptor usage.
+- Network bandwidth.
+- Queue depth.
+- Send-buffer saturation.
+- Runtime event-loop or thread-pool health.
+
+## Message Tracing
+
+Assign a correlation ID or event ID.
+
+    eventId = EVT-101
+
+Track it across:
+
+    Client
+       |
+    Connection Server
+       |
+    Business Service
+       |
+    Broker
+       |
+    Destination Connection Server
+       |
+    Recipient
+
+This helps identify where an event was delayed or lost.
+
+## Important Principle
+
+Monitor the complete logical message path, not only individual service health.
+
+---
+
+# 42. Architecture Trade-Offs
+
+| Design Decision | Benefit | Trade-Off |
+|---|---|---|
+| Short Polling | Simplicity | Repeated requests and latency |
+| Long Polling | HTTP compatibility and near-real-time updates | Waiting connections and reconnect overhead |
+| SSE | Simple one-way streaming | No bidirectional application channel |
+| WebSockets | Persistent interactive communication | Connection lifecycle complexity |
+| Frequent Heartbeat | Faster failure detection | Higher bandwidth and CPU cost |
+| Longer Timeout | Reduced false offline transitions | Staler presence |
+| Shared Registry | Targeted routing | Distributed ownership consistency |
+| Redis Pub/Sub | Low-latency event routing | No durable replay for missed publications |
+| Kafka | Durable events and replay | Operational complexity |
+| RabbitMQ | Flexible queuing and routing | Broker and queue management cost |
+| Horizontal Scaling | Increased aggregate capacity | Cross-server routing |
+| Vertical Scaling | Greater connection density | Machine resource limits |
+| Eventual Consistency | Improved scalability | Temporary disagreement |
+| Graceful Degradation | Service stability | Reduced freshness or precision |
+| Privacy Filtering | User protection | Additional authorization work |
+
+## Main Architectural Lesson
+
+The lowest-latency transport does not automatically produce the simplest, cheapest, or most reliable system.
+
+The architecture must balance:
+
+- Latency.
+- Throughput.
+- Connection resources.
+- Recovery.
+- Reliability.
+- Privacy.
+- Operational complexity.
+
+---
+
+# 43. Complete Real-Time System Architecture
+
+## High-Level Architecture
+
+    +---------------------------+
+    |   Browser / Mobile Client |
+    +-------------+-------------+
+                  |
+                  | Long Polling / SSE / WebSocket
+                  v
+    +---------------------------+
+    |       Load Balancer       |
+    +-------------+-------------+
+                  |
+                  v
+    +---------------------------+
+    |   Connection Server Fleet |
+    |---------------------------|
+    | Socket Ownership          |
+    | Heartbeats                |
+    | Local Connection State    |
+    | Message Transmission      |
+    +-------------+-------------+
+                  |
+                  v
+    +---------------------------+
+    |      Routing Service      |
+    +-------------+-------------+
+                  |
+          +-------+-------+
+          |               |
+          v               v
+    Connection        Pub/Sub or
+    Registry          Message Broker
+          |               |
+          +-------+-------+
+                  |
+                  v
+    +---------------------------+
+    |     Business Services     |
+    |---------------------------|
+    | Chat Service              |
+    | Notification Service      |
+    | Collaboration Service     |
+    | Room Management           |
+    +-------------+-------------+
+                  |
+                  v
+    +---------------------------+
+    | Durable Database / Events |
+    | Recovery History          |
+    +---------------------------+
+
+## Presence Pipeline
+
+    Client Heartbeats
+           +
+    Application Activity
+           +
+    Connection State
+           |
+           v
+    Session Presence Store
+           |
+           v
+    Multi-Device Aggregation
+           |
+           v
+    User Presence Policy
+           |
+           v
+    Privacy Filter
+           |
+           v
+    Presence Event Publishing
+           |
+           v
+    Authorized Viewers
+
+## Recovery Pipeline
+
+    Connection Failure
+           |
+           v
+    Exponential Backoff + Jitter
+           |
+           v
+    Reconnect
+           |
+           v
+    Authenticate
+           |
+           v
+    Register Connection Ownership
+           |
+           v
+    Recover Events After Cursor
+           |
+           v
+    Deduplicate Events
+           |
+           v
+    Resume Live Communication
+
+---
+
+# 44. Practical Case Studies
+
+## Case Study 1: Live Business Dashboard
+
+### Requirements
+
+- A few updates per minute.
+- Mainly server-to-client communication.
+- Corporate network compatibility.
+- Automatic update recovery.
+
+### Recommended Approach
+
+Use SSE if the infrastructure supports continuous HTTP streaming.
+
+Long polling is a practical fallback if streaming is unreliable.
+
+### Architecture
+
+    Business Service
+           |
+           v
+    Event Store
+           |
+           v
+    SSE Server
+           |
+           v
+    Browser Dashboard
+
+### Recovery
+
+- Event IDs.
+- Automatic reconnection.
+- Retained update history.
+- Fresh snapshot when the cursor expires.
+
+### Why Not WebSockets?
+
+The client does not need continuous bidirectional communication.
+
+A full WebSocket architecture may add unnecessary operational complexity.
+
+---
+
+## Case Study 2: Collaborative Design Tool
+
+### Requirements
+
+- Real-time cursor position.
+- User selections.
+- Continuous document edits.
+- Multiple users in the same room.
+- Low latency.
+
+### Recommended Approach
+
+Use WebSockets.
+
+### Architecture
+
+    User A          User B          User C
+       |               |               |
+       v               v               v
+    WebSocket       WebSocket       WebSocket
+       |               |               |
+       +---------------+---------------+
+                       |
+                       v
+                Room Routing Layer
+                       |
+                       v
+                Collaboration Service
+                       |
+                       v
+                Durable Document State
+
+### Reliability Classification
+
+Cursor movements:
+
+- Best-effort.
+- Latest position is most valuable.
+- Can coalesce obsolete updates.
+
+Document edits:
+
+- Require appropriate durability.
+- Need ordering or conflict-resolution semantics.
+- Require recovery after reconnect.
+
+### Key Lesson
+
+Do not treat every collaboration event as equally important.
+
+---
+
+## Case Study 3: Large Chat Application
+
+### Requirements
+
+- Millions of users.
+- Frequent bidirectional messages.
+- Typing indicators.
+- Presence.
+- Offline message recovery.
+- Multi-device delivery.
+
+### Recommended Architecture
+
+    Client
+       |
+       v
+    Load Balancer
+       |
+       v
+    WebSocket Server Fleet
+       |
+       v
+    Message Service
+       |
+       +--------------------+
+       |                    |
+       v                    v
+    Durable Store       Event Broker
+                            |
+                            v
+                     Routing Service
+                            |
+                            v
+                     Connection Registry
+                            |
+                            v
+                     Recipient WebSocket
+
+### Supporting Components
+
+- Redis for connection registry or transient routing.
+- Kafka or RabbitMQ where durable asynchronous processing is needed.
+- Presence service.
+- Recovery APIs.
+- Push notification infrastructure.
+- Monitoring and observability.
+
+### Key Lesson
+
+WebSockets provide the live communication channel.
+
+They are only one component of a complete reliable messaging system.
+
+---
+
+## Case Study 4: Large-Scale Presence System
+
+### Requirements
+
+- Millions of active sessions.
+- Online, away, and offline states.
+- Multiple devices.
+- User privacy.
+- Mobile network transitions.
+
+### Recommended Architecture
+
+    Heartbeats and Activity
+              |
+              v
+    Regional Connection Servers
+              |
+              v
+    Distributed Session State
+              |
+              v
+    Presence Aggregation
+              |
+              v
+    Privacy Evaluation
+              |
+              v
+    Interested Subscribers
+
+### Scaling Strategies
+
+- Batch heartbeats.
+- Use expiring session state.
+- Process expiration using time buckets.
+- Aggregate devices.
+- Publish meaningful status changes only.
+- Accept bounded presence staleness.
+
+### Key Lesson
+
+Presence accuracy should not destabilize core messaging.
+
+---
+
+## Case Study 5: Live Deployment Progress
+
+### Requirements
+
+A browser displays:
+
+- Build started.
+- Build progress.
+- Test execution.
+- Deployment progress.
+- Completion or failure.
+
+### Recommended Approach
+
+Use SSE.
+
+### Event Examples
+
+    id: 1
+    event: build
+    data: {"status":"STARTED"}
+
+    id: 2
+    event: build
+    data: {"progress":50}
+
+    id: 3
+    event: deployment
+    data: {"status":"COMPLETED"}
+
+### Key Lesson
+
+One-way streaming is sufficient when user interaction does not require a continuous bidirectional channel.
+
+---
+
+# 45. Common System Design Mistakes
+
+## Mistake 1: Polling Every Second
+
+Generates unnecessary requests when nothing changes.
+
+Use an appropriate held or streaming mechanism when freshness requirements justify it.
+
+## Mistake 2: Choosing WebSockets for Every Real-Time Requirement
+
+SSE or long polling may be simpler for mostly one-way communication.
+
+## Mistake 3: Assuming WebSockets Guarantee Business Delivery
+
+WebSocket transport reliability does not automatically provide durable application processing.
+
+## Mistake 4: Reconnecting Without Recovery State
+
+A new connection does not restore events that occurred during the disconnected period.
+
+## Mistake 5: Keeping All Business Logic Inside WebSocket Servers
+
+This tightly couples application behavior to connection ownership.
+
+## Mistake 6: Adding Servers Without Cross-Server Routing
+
+Users connected to different servers still need a communication path.
+
+## Mistake 7: Load Balancing Using Only Connection Count
+
+Highly active connections may consume far more resources than idle connections.
+
+## Mistake 8: Treating Redis Pub/Sub as a Durable Message Store
+
+Disconnected subscribers can miss events.
+
+## Mistake 9: Assuming Kafka Automatically Routes to the Correct WebSocket
+
+Kafka partitions and consumer groups distribute processing work, not necessarily destination socket ownership.
+
+## Mistake 10: Writing Every Heartbeat Directly to a Durable Database at Massive Scale
+
+This may generate excessive write traffic.
+
+Use batching, in-memory state, and expiry where appropriate.
+
+## Mistake 11: Modeling Presence as One Boolean
+
+Presence depends on sessions, activity, timeouts, product rules, and privacy.
+
+## Mistake 12: Marking a Multi-Device User Offline After One Disconnect
+
+Aggregate all relevant active sessions.
+
+## Mistake 13: Sending Hidden Presence Data to Unauthorized Clients
+
+Apply privacy checks before transmission.
+
+## Mistake 14: Allowing Unlimited Outbound Buffers
+
+Slow clients can exhaust server memory.
+
+Use bounded queues and appropriate recovery.
+
+## Mistake 15: Monitoring Only Server Uptime
+
+A connection server can be healthy while routing, broker delivery, or presence propagation is failing.
+
+## Mistake 16: Reconnecting Every Client Immediately After Failure
+
+Can cause a synchronized reconnection storm.
+
+Use backoff, jitter, and admission control.
+
+## Mistake 17: Broadcasting Every Presence Heartbeat
+
+Most heartbeats do not change user-visible state.
+
+Publish meaningful status changes rather than every raw signal.
+
+---
+
+# 46. Interview Questions and Answers
+
+## Q1. What is real-time communication?
+
+It is the exchange of information with sufficiently low delay for the intended user experience, without requiring manual refresh.
+
+## Q2. What is short polling?
+
+The client repeatedly sends HTTP requests at regular intervals to check for new information.
+
+## Q3. What is long polling?
+
+The client sends an HTTP request that the server holds until an event becomes available or a timeout occurs.
+
+The client opens another request after the response.
+
+## Q4. How is long polling different from short polling?
+
+Short polling repeatedly asks for updates.
+
+Long polling waits for an update before responding.
+
+## Q5. Why is long polling expensive at scale?
+
+Large numbers of waiting requests consume connection resources.
+
+Every completed response or timeout also creates another request cycle.
+
+## Q6. What is a WebSocket?
+
+A WebSocket is a communication protocol that provides persistent bidirectional messaging between client and server.
+
+## Q7. How does a WebSocket connection begin?
+
+A common HTTP/1.1 mechanism starts with an HTTP upgrade request.
+
+The server accepts with a 101 Switching Protocols response.
+
+## Q8. Why are WebSockets useful for chat applications?
+
+Chat requires both client-to-server and server-to-client messaging with low latency and frequent small events.
+
+## Q9. Do WebSockets guarantee message delivery?
+
+They provide transport communication, but business-level reliability still requires appropriate acknowledgement, persistence, retry, deduplication, and recovery.
+
+## Q10. What is a heartbeat?
+
+A small periodic signal used to infer whether a connection or session remains reachable.
+
+## Q11. What happens when heartbeats stop?
+
+After the configured tolerance, the system may mark the session stale or offline and initiate recovery or cleanup.
+
+## Q12. What is SSE?
+
+Server-Sent Events provide continuous server-to-browser text events over an open HTTP response stream.
+
+## Q13. Why use SSE instead of WebSockets?
+
+SSE is often simpler for one-way updates.
+
+It also provides browser-managed reconnection and event-ID support.
+
+## Q14. How does SSE recover missed events?
+
+The browser can provide its last event ID during reconnection.
+
+The server can replay newer events if retained history exists.
+
+## Q15. Why are WebSockets harder to scale than ordinary HTTP?
+
+Each persistent connection is owned by a particular server.
+
+Messages must be routed to whichever server currently owns the destination socket.
+
+## Q16. What is a connection registry?
+
+A shared or discoverable mapping between users or sessions and their connection-owning servers.
+
+## Q17. What is a sticky session?
+
+A routing arrangement that keeps related client communication associated with a particular backend.
+
+An already established WebSocket inherently remains attached to its connection owner.
+
+## Q18. How do users connected to different WebSocket servers communicate?
+
+Use a shared routing layer, direct server-to-server routing, pub/sub, or a message broker.
+
+## Q19. How does Redis Pub/Sub help?
+
+A producer publishes an event to a channel.
+
+Interested connection servers receive the event and forward it to their connected clients.
+
+## Q20. What is the main limitation of Redis Pub/Sub?
+
+It does not automatically retain messages for disconnected subscribers.
+
+## Q21. Why might Kafka be used?
+
+Kafka can support durable event streaming, replay, partitioned processing, and decoupled asynchronous consumers.
+
+## Q22. Can Kafka replace the connection registry?
+
+No.
+
+Kafka consumer assignment does not automatically identify which server owns the recipient's live socket.
+
+## Q23. Why is connection count insufficient for load balancing?
+
+Connections can have very different message rates, CPU costs, and bandwidth consumption.
+
+## Q24. What is presence?
+
+Presence is a product-visible estimate of a user's availability or activity.
+
+## Q25. Is an open WebSocket proof that a user is active?
+
+No.
+
+The device may remain connected while the user is away.
+
+## Q26. How is multi-device presence calculated?
+
+Track each device session independently and aggregate according to product policy.
+
+A common rule is online if at least one authorized session is online.
+
+## Q27. What is presence flapping?
+
+Repeated and unnecessary transitions between online and offline, often caused by network instability or aggressive timeouts.
+
+## Q28. Why is presence eventually consistent?
+
+Slightly stale presence is often acceptable and reduces distributed coordination overhead.
+
+## Q29. What is graceful degradation?
+
+Deliberately reducing non-critical freshness or functionality under overload to preserve overall service stability.
+
+## Q30. What is backpressure?
+
+A method of regulating work when a receiver or downstream service cannot keep up with the incoming data rate.
+
+## Q31. How does a mobile application affect presence?
+
+Mobile applications can be suspended, lose background connectivity, or switch networks.
+
+Presence must account for these normal lifecycle behaviors.
+
+## Q32. Why is presence privacy important?
+
+Availability and last-seen information reveal personal activity patterns.
+
+The system must only expose presence to authorized viewers.
+
+## Q33. What happens when a WebSocket server crashes?
+
+Clients reconnect, old routing state expires, new connection ownership is registered, and missed durable events are recovered.
+
+## Q34. How can reconnect storms be prevented?
+
+Use exponential backoff, jitter, graceful draining, admission controls, and capacity planning.
+
+## Q35. What is the difference between transport state and business state?
+
+Transport state describes the connection.
+
+Business state describes application data and processing outcomes that may need to survive connection failures.
+
+---
+
+# 47. Quick Revision Notes
+
+## Short Polling
+
+- Client sends requests repeatedly.
+- Simple implementation.
+- Can create unnecessary traffic.
+- Latency depends on polling interval.
+
+## Long Polling
+
+- Server holds an HTTP request.
+- Responds when an event arrives or timeout occurs.
+- Client immediately opens a new request.
+- Use a cursor to recover missed events.
+- Suitable for occasional updates and compatibility.
+
+## WebSockets
+
+- Persistent bidirectional communication.
+- Commonly starts with an HTTP upgrade handshake.
+- Suitable for chat and collaboration.
+- Supports text and binary frames.
+- Requires explicit lifecycle and reliability design.
+
+## SSE
+
+- Persistent one-way HTTP event stream.
+- Server sends text events to browser.
+- Supports automatic reconnection.
+- Event IDs can enable recovery.
+- Suitable for notifications, dashboards, and progress updates.
+
+## WebSocket Scaling
+
+- Persistent sockets have server ownership.
+- Separate connection servers from business services.
+- Use a connection registry.
+- Route events through direct routing or pub/sub.
+- Scale according to actual workload.
+
+## Redis Pub/Sub
+
+- Low-latency transient event distribution.
+- Publisher sends to a channel.
+- Subscribers receive live events.
+- Does not provide durable replay for missed events.
+
+## Kafka
+
+- Durable partitioned event log.
+- Producers publish events.
+- Consumers process events.
+- Consumer groups distribute work.
+- Offsets track progress.
+- Connection routing remains a separate concern.
+
+## Presence
+
+- Derived from heartbeat and activity.
+- Not a perfect Boolean fact.
+- Session-level state is aggregated into user-level state.
+- Mobile lifecycle affects reachability.
+- Privacy rules determine visible status.
+
+## Presence Scaling
+
+- Expiring soft state.
+- Batched heartbeat processing.
+- Time-bucket expiration.
+- Multi-device aggregation.
+- Regional distribution.
+- Eventual consistency.
+- Graceful degradation.
+
+## Recovery
+
+- Detect disconnection.
+- Reconnect with backoff.
+- Restore authentication and logical session.
+- Recover events after the last confirmed cursor.
+- Deduplicate.
+- Resume live communication.
+
+---
+
+# 48. Important Terminology
+
+| Term | Meaning |
+|---|---|
+| Polling | Repeated client requests for updates |
+| Long Polling | Held HTTP request that waits for an event |
+| SSE | One-way server-to-client HTTP event streaming |
+| WebSocket | Persistent bidirectional communication protocol |
+| HTTP Upgrade | Protocol-switching mechanism |
+| Persistent Connection | Long-lived communication channel |
+| Bidirectional | Communication in both directions |
+| Event ID | Identifier of an event or recovery position |
+| Catch-Up Cursor | Last-known logical progress position |
+| Heartbeat | Signal used to infer connection liveness |
+| Ping/Pong | Request-response signals for connection health |
+| Connection Registry | Mapping of sessions to connection servers |
+| Connection Terminator | Server that owns active client connections |
+| Sticky Session | Routing arrangement tied to a backend |
+| Pub/Sub | Publisher-to-subscriber event distribution |
+| Message Broker | Infrastructure for asynchronous event transport |
+| Kafka Topic | Logical category of Kafka events |
+| Kafka Partition | Ordered subdivision of a Kafka topic |
+| Kafka Offset | Event position within a partition |
+| Consumer Group | Consumers sharing event-processing work |
+| Presence | Inferred user availability or activity |
+| TTL | Time after which state expires |
+| Soft State | Expiring state that can be reconstructed |
+| Eventual Consistency | Distributed views converge over time |
+| Graceful Degradation | Reduced non-critical functionality under load |
+| Backpressure | Regulation of work when consumers are overloaded |
+| Fan-out | Distribution of an event to multiple destinations |
+| Jitter | Random variation added to timing |
+| Reconnect Storm | Large synchronized connection-establishment spike |
+| Deduplication | Suppression of duplicate logical events |
+| Idempotency | Repeated operation without unintended extra effects |
+| Stale Connection | Connection no longer reliably reachable |
+| Connection Draining | Gradual removal of connections before maintenance |
+
+---
+
+# 49. Final Architecture Summary
+
+Real-time communication is not simply about selecting WebSockets.
+
+It is about choosing the appropriate communication model and designing the infrastructure necessary to keep the application correct when connections fail.
+
+## Communication Evolution
+
+    Traditional HTTP
+          |
+          v
+    Short Polling
+          |
+          v
+    Long Polling
+          |
+          +------------------+
+          |                  |
+          v                  v
+         SSE             WebSockets
+          |                  |
+          |                  v
+          |          Distributed Routing
+          |                  |
+          +--------+---------+
+                   |
+                   v
+               Recovery
+                   |
+                   v
+            Presence Systems
+
+These mechanisms form a set of architectural alternatives rather than a mandatory upgrade sequence.
+
+## Transport Selection Mental Model
+
+    Need occasional updates?
+
+         Long Polling
+
+    Need continuous server-to-browser updates?
+
+         SSE
+
+    Need frequent bidirectional communication?
+
+         WebSockets
+
+## Scaled WebSocket Mental Model
+
+    Client A
+       |
+       v
+    Connection Server A
+       |
+       v
+    Business Service
+       |
+       v
+    Routing / Event Broker
+       |
+       v
+    Connection Server B
+       |
+       v
+    Client B
+
+## Presence Mental Model
+
+    Heartbeats
+         +
+    Connection State
+         +
+    User Activity
+         +
+    Multiple Devices
+         |
+         v
+    Presence Aggregation
+         |
+         v
+    Product Rules
+         |
+         v
+    Privacy Filtering
+         |
+         v
+    Visible Presence
+
+## Top 20 Points to Remember
+
+1. Real-time communication is a workload requirement, not a specific technology.
+
+2. Short polling repeatedly checks the server for updates.
+
+3. Long polling holds a request until an event or timeout.
+
+4. SSE provides continuous one-way server-to-client streaming.
+
+5. WebSockets provide persistent bidirectional communication.
+
+6. A WebSocket handshake does not automatically provide business reliability.
+
+7. Application messages may need stable IDs and acknowledgements.
+
+8. Connections can fail at any time.
+
+9. Reconnection must be combined with missed-event recovery.
+
+10. Persistent connections make horizontal scaling stateful.
+
+11. Connection servers should be separated from business logic.
+
+12. Connection registries identify destination socket ownership.
+
+13. Redis Pub/Sub is useful for transient cross-server routing.
+
+14. Kafka and RabbitMQ can support more durable asynchronous processing when required.
+
+15. Connection count alone does not measure server load.
+
+16. Presence is an estimate based on incomplete signals.
+
+17. Multi-device presence requires session aggregation.
+
+18. Presence systems can use eventual consistency and graceful degradation.
+
+19. Presence visibility must respect privacy and authorization.
+
+20. Logical application state must survive physical connection failures.
+
+---
+
+# Conclusion
+
+Real-time communication systems involve much more than keeping a connection open.
+
+A complete architecture must handle:
+
+- Communication direction.
+- Connection lifecycle.
+- Network failures.
+- Missed events.
+- Message reliability.
+- Cross-server routing.
+- Connection ownership.
+- Horizontal scaling.
+- Heartbeat processing.
+- Presence aggregation.
+- Privacy.
+- Backpressure.
+- Monitoring.
+
+Long polling provides a practical HTTP-compatible communication model.
+
+SSE provides simple server-to-client streaming.
+
+WebSockets provide persistent bidirectional communication for highly interactive applications.
+
+Distributed connection infrastructure, routing registries, pub/sub systems, and message brokers make it possible to scale these communication models across many servers.
+
+Presence systems demonstrate how even a simple online indicator requires distributed state, expiration, activity inference, multi-device aggregation, and privacy controls.
+
+The most important architectural principle is:
+
+    Preserve logical application continuity
+    independently of physical network connections.
+
+Connections disconnect.
+
+Servers restart.
+
+Networks change.
+
+Events arrive during recovery.
+
+Presence becomes stale.
+
+A well-designed real-time communication system expects these failures and recovers gracefully while keeping the user experience responsive.
+
+    REAL-TIME COMMUNICATION
+              =
+    LOW LATENCY
+              +
+    CONNECTION MANAGEMENT
+              +
+    RELIABLE RECOVERY
+              +
+    DISTRIBUTED ROUTING
+              +
+    SCALABILITY
+              +
+    PRIVACY
+
+That is the central system design lesson of Section 14.
