@@ -1,0 +1,3837 @@
+# Section 13 - WhatsApp System Design
+
+## Table of Contents
+
+1. Introduction
+2. Functional Requirements
+3. Non-Functional Requirements
+4. Capacity Estimation
+5. High-Level Architecture
+6. Message Protocol
+7. Persistent Connections
+8. Connection Resumption
+9. Message Envelope
+10. Real-Time Message Delivery
+11. Offline Message Delivery
+12. Message Receipts
+13. Message Ordering
+14. Retry Mechanism
+15. Message Deduplication
+16. Presence Management
+17. Push Notifications
+18. Group Messaging
+19. Multi-Device Synchronization
+20. End-to-End Encryption
+21. Signal Protocol
+22. X3DH Key Exchange
+23. Double Ratchet Algorithm
+24. Forward Secrecy
+25. Sender Keys
+26. Safety Numbers
+27. Media Sharing Architecture
+28. Encrypted Media Storage
+29. Encrypted Previews
+30. Streaming Decryption
+31. Offline Backlog Recovery
+32. Database and Storage Design
+33. Scalability Strategies
+34. Failure Handling
+35. Monitoring and Observability
+36. Security Considerations
+37. Architecture Trade-Offs
+38. Complete End-to-End Architecture
+39. Interview Questions and Answers
+40. Quick Revision Notes
+
+---
+
+# 1. Introduction
+
+WhatsApp is a real-time messaging platform that allows users to exchange messages, media, documents, and other communication events over the internet.
+
+Unlike applications such as YouTube and Instagram, where the primary challenge involves distributing content to many consumers, WhatsApp focuses on delivering private messages to specific recipients with extremely low latency.
+
+The major challenges are:
+
+- Real-time communication.
+- Billions of users.
+- Millions of messages per second.
+- Persistent network connections.
+- Unreliable mobile networks.
+- Offline message delivery.
+- Reliable acknowledgements.
+- Message ordering.
+- Duplicate prevention.
+- Group messaging.
+- Multi-device synchronization.
+- End-to-end encryption.
+- Large media transfers.
+- Battery and bandwidth optimization.
+
+## Core Objective
+
+Deliver the right message to the right recipient:
+
+- As quickly as possible.
+- Without losing the message.
+- Without displaying duplicates.
+- With appropriate conversation ordering.
+- Without allowing intermediate servers to read protected content.
+- Even when the recipient is offline.
+
+## Source Note
+
+The scale figures, protocol descriptions, and architectural assumptions in these notes are based on the Section 13 course handout.
+
+They should be treated as system-design learning assumptions rather than independently verified current WhatsApp production implementation details.
+
+---
+
+# 2. Functional Requirements
+
+Functional requirements describe what the system should provide to users.
+
+## Core Requirements
+
+- Send and receive text messages.
+- Support one-to-one conversations.
+- Support group conversations.
+- Send images, videos, documents, and voice messages.
+- Deliver messages to online users immediately.
+- Store messages for offline recipients.
+- Deliver pending messages when users reconnect.
+- Support message delivery receipts.
+- Support read receipts.
+- Display typing indicators.
+- Display presence and last-seen information according to privacy settings.
+- Support multiple devices.
+- Synchronize message and read state across devices.
+- Support encrypted chat backups.
+- Support disappearing messages.
+- Support network transitions between Wi-Fi and cellular networks.
+- Provide end-to-end encryption.
+
+Voice and video calling are also wider product requirements, but their real-time media transport architecture is outside the primary scope of this messaging design.
+
+---
+
+# 3. Non-Functional Requirements
+
+Non-functional requirements describe how well the system should operate.
+
+| Requirement | Description |
+|---|---|
+| Low Latency | Messages should reach online recipients almost immediately |
+| Scalability | Handle billions of users and millions of messages per second |
+| High Availability | Messaging should continue despite infrastructure failures |
+| Reliability | Accepted messages should not be silently lost |
+| Durability | Pending messages must survive server failures |
+| Security | Protect messages using endpoint encryption |
+| Privacy | Prevent intermediate servers from reading protected content |
+| Consistency | Maintain correct message and receipt state |
+| Fault Tolerance | Recover from network and server failures |
+| Efficiency | Reduce bandwidth, CPU, battery, and storage consumption |
+| Global Distribution | Support users across geographical regions |
+| Extensibility | Support new features without breaking older clients |
+
+## Important Design Goal
+
+According to the course assumptions, online messages should ideally reach the recipient within approximately 100 milliseconds.
+
+Messaging applications are particularly sensitive to latency because conversations are interactive.
+
+A delay in a video download may be acceptable, but repeated delays in a live conversation make the application feel broken.
+
+---
+
+# 4. Capacity Estimation
+
+## Course Scale Assumptions
+
+| Metric | Estimated Value |
+|---|---|
+| Total Users | More than 2 billion |
+| Messages Per Day | More than 100 billion |
+| Average Messages Per User Per Day | Approximately 50 |
+| Average Messages Per Second | Approximately 1.16 million |
+| Illustrative Peak Traffic | Around 10 million messages/second or more |
+| Group Size | Up to 256 members in the course assignment |
+| Messages Containing Attachments | Approximately 30% |
+
+These are course assumptions, not necessarily current production limits.
+
+## Messages Per Second
+
+Total seconds in one day:
+
+    24 × 60 × 60 = 86,400 seconds
+
+Average throughput:
+
+    100,000,000,000 / 86,400
+
+    = 1,157,407 messages/second
+
+Approximately:
+
+    1.16 million messages per second
+
+## Peak Traffic
+
+Traffic is not distributed uniformly throughout the day.
+
+Traffic spikes can occur during:
+
+- Festivals.
+- Sporting events.
+- New Year celebrations.
+- Breaking news.
+- Simultaneous network recovery.
+- Regional outages.
+
+The course considers peak traffic of approximately:
+
+    10 million messages per second or more
+
+## Media Size Assumptions
+
+| Media Type | Illustrative Average Size |
+|---|---:|
+| Photo | 2 MB |
+| Video | 10 MB |
+| Voice Message | 100 KB |
+
+Approximately 30% of messages contain attachments in the course model.
+
+    100 billion × 0.30
+    = 30 billion attachment-containing messages/day
+
+However, exact media storage requirements cannot be calculated without knowing:
+
+- Distribution of attachment types.
+- Average compression ratios.
+- Media retention periods.
+- Replication factors.
+- Backup policies.
+- Group-media reuse.
+
+## Why Capacity Estimation Matters
+
+Capacity estimation helps determine:
+
+- Number of connection servers.
+- Message-routing capacity.
+- Storage requirements.
+- Network bandwidth.
+- Database partitioning.
+- Replication requirements.
+- Group fan-out capacity.
+- Media-transfer capacity.
+
+---
+
+# 5. High-Level Architecture
+
+## Major Components
+
+1. Mobile and desktop clients.
+2. Global load balancers.
+3. Connection servers.
+4. Session directory or connection registry.
+5. Message-routing service.
+6. Offline message store.
+7. Receipt service.
+8. Presence service.
+9. Push-notification service.
+10. Group messaging service.
+11. Encryption public-key service.
+12. Media upload/download service.
+13. Distributed encrypted object storage.
+14. Multi-device synchronization service.
+15. Monitoring and observability infrastructure.
+
+## Architecture Flow
+
+    Sender Client
+         |
+         | Persistent Connection
+         v
+    Load Balancer
+         |
+         v
+    Connection Server
+         |
+         v
+    Message Routing Service
+         |
+         +-------------------------------+
+         |                               |
+         v                               v
+    Recipient Online                Recipient Offline
+         |                               |
+         v                               v
+    Recipient Connection           Offline Message Store
+         Server                          |
+         |                               |
+         v                               v
+    Recipient Client               Push Notification
+                                         |
+                                         v
+                                  Recipient Reconnects
+                                         |
+                                         v
+                                  Pending Delivery
+
+Supporting components:
+
+    Public-Key Service
+    Presence Service
+    Receipt Service
+    Group Service
+    Device Synchronization Service
+
+Separate media path:
+
+    Sender Client
+         |
+         v
+    Media Upload Service
+         |
+         v
+    Encrypted Object Storage
+         |
+         v
+    Recipient Client
+
+These are logical architecture components. They do not necessarily represent separate production microservices.
+
+## Responsibilities
+
+| Component | Responsibility |
+|---|---|
+| Load Balancer | Distribute incoming connections |
+| Connection Server | Maintain active client connections |
+| Session Registry | Locate the server currently serving a device |
+| Message Router | Route encrypted messages to destination devices |
+| Offline Store | Retain pending encrypted messages |
+| Receipt Service | Track message delivery and read progress |
+| Presence Service | Estimate device reachability and user presence |
+| Push Service | Signal background or disconnected devices |
+| Group Service | Manage membership and recipient fan-out |
+| Public-Key Service | Distribute public encryption key material |
+| Media Service | Handle large encrypted file transfers |
+| Object Storage | Store encrypted media blobs |
+| Sync Service | Coordinate account state across devices |
+
+---
+
+# 6. Message Protocol
+
+A messaging protocol defines how clients and servers communicate.
+
+It determines:
+
+- Message format.
+- Message identity.
+- Ordering information.
+- Connection establishment.
+- Session recovery.
+- Acknowledgements.
+- Retry behavior.
+- Encryption-related metadata.
+- Supported message types.
+- Compatibility between client versions.
+
+## Why Ordinary HTTP Alone Is Not Enough
+
+Traditional request-response communication:
+
+    Client ---- Request ----> Server
+
+    Client <--- Response ---- Server
+
+The client normally initiates the interaction.
+
+For an instant messaging application, the server must also be able to deliver messages immediately when they arrive.
+
+Repeated polling would:
+
+- Increase latency.
+- Generate unnecessary requests.
+- Consume bandwidth.
+- Increase battery usage.
+- Increase server overhead.
+
+Persistent bidirectional communication is therefore a better fit.
+
+## XMPP
+
+XMPP stands for Extensible Messaging and Presence Protocol.
+
+It is an established communication protocol designed for messaging and presence-related applications.
+
+The course describes WhatsApp as initially using XMPP and subsequently moving toward a customized protocol.
+
+An illustrative XML message:
+
+    <message>
+        <from>Alice</from>
+        <to>Bob</to>
+        <body>Hello</body>
+    </message>
+
+The main concern in the course is XML verbosity.
+
+At billions of messages per day, unnecessary protocol bytes can significantly increase resource consumption.
+
+## Custom Binary Protocol
+
+A compact binary protocol represents message fields using a more efficient encoded format.
+
+The lecture compares this approach to serialization technologies such as Protocol Buffers.
+
+Advantages:
+
+- Smaller message envelopes.
+- Lower network bandwidth.
+- Reduced parsing overhead.
+- Better mobile efficiency.
+- Improved battery consumption.
+- Application-specific acknowledgement semantics.
+- Better integration with session recovery.
+- Encryption-aware message formats.
+- Greater control over future extensions.
+
+Disadvantages:
+
+- More engineering responsibility.
+- Custom compatibility requirements.
+- Increased protocol maintenance.
+- More complicated debugging.
+
+## XMPP vs Custom Protocol
+
+| XMPP | Custom Binary Protocol |
+|---|---|
+| Established standard | Application-specific design |
+| Commonly XML-based | Compact binary encoding |
+| Existing ecosystem | Greater control over semantics |
+| Extensible through standards | Custom feature negotiation |
+| Easier initial integration | Higher initial engineering effort |
+| Potentially larger envelopes | Optimized mobile overhead |
+
+The comparison depends on the actual implementations. A custom protocol is not automatically superior in every situation.
+
+## Message Reliability Classes
+
+Not every event requires the same reliability.
+
+| Event | Reliability Requirement |
+|---|---|
+| Text Message | Durable delivery and retry |
+| Media Message Metadata | Durable delivery and retry |
+| Delivery Receipt | Reliable state convergence |
+| Read Receipt | Reliable state convergence |
+| Typing Indicator | Best-effort |
+| Temporary Presence Update | Best-effort |
+
+Losing a typing indicator is acceptable.
+
+Losing an actual chat message is not.
+
+---
+
+# 7. Persistent Connections
+
+A persistent connection is a long-lived network connection between a client and a server.
+
+Instead of opening a new connection for every message, the client maintains an active communication channel.
+
+## Basic Flow
+
+    Alice <==== Connection Server ====> Bob
+
+Both clients maintain their own connection with the messaging infrastructure.
+
+Messages can therefore be pushed directly to reachable clients.
+
+## Benefits
+
+- Low message-delivery latency.
+- Server-initiated communication.
+- Reduced connection-establishment overhead.
+- Real-time typing indicators.
+- Immediate delivery receipts.
+- Fast presence updates.
+- Efficient bidirectional communication.
+
+## Technologies
+
+Possible implementation choices for a messaging system include:
+
+- WebSockets.
+- Persistent TCP connections.
+- Custom TCP-based protocols.
+
+These are architectural options, not a claim about the exact current WhatsApp transport implementation.
+
+## Connection Servers
+
+Connection servers specialize in maintaining large numbers of active sessions.
+
+Each connection requires resources such as:
+
+- Memory.
+- Socket descriptors.
+- Session metadata.
+- Heartbeat processing.
+- Network buffers.
+- Encryption-related transport state.
+
+At billions of users, connection management becomes an independent scaling problem.
+
+## Connection Memory Example
+
+Assume:
+
+    Concurrent connections = 100 million
+    Application memory per connection = 5 KB
+
+Estimated application connection memory:
+
+    100,000,000 × 5 KB
+    = 500 GB
+
+This excludes operating-system buffers, transport overhead, replication, and other server resources.
+
+Not all registered users are simultaneously connected.
+
+## Connection Scaling
+
+Connections can be distributed across multiple servers.
+
+    Global Load Balancer
+             |
+       +-----+-----+
+       |     |     |
+       v     v     v
+      CS1   CS2   CS3
+
+    CS1 = Connection Server 1
+    CS2 = Connection Server 2
+    CS3 = Connection Server 3
+
+A session registry helps locate the connection server associated with a destination device.
+
+---
+
+# 8. Connection Resumption
+
+Mobile devices frequently change networks.
+
+For example:
+
+    Wi-Fi --> Cellular --> Wi-Fi
+
+During a transition:
+
+- IP addresses may change.
+- Existing connections may disconnect.
+- Messages may remain in flight.
+- Acknowledgements may be lost.
+- Clients may reconnect to a different server.
+
+## Problem
+
+If the system treats every reconnection as a completely new logical session, it may:
+
+- Lose delivery context.
+- Repeat previously delivered messages.
+- Lose acknowledgement progress.
+- Perform unnecessary authentication or recovery work.
+
+## Solution: Session Resumption
+
+The client maintains a logical session identity and relevant delivery information.
+
+When the connection breaks:
+
+1. Client detects the disconnection.
+2. Client establishes a new network connection.
+3. Client presents authenticated session-resumption information.
+4. Server verifies the session.
+5. Required routing and delivery context is restored.
+6. Pending messages are recovered.
+7. Normal messaging continues.
+
+## Example
+
+    Alice connected through Wi-Fi
+                 |
+                 v
+        Wi-Fi connection drops
+                 |
+                 v
+        Alice switches to cellular
+                 |
+                 v
+        Establish new connection
+                 |
+                 v
+        Resume logical session
+                 |
+                 v
+        Continue message delivery
+
+## Important Distinction
+
+    Physical Connection != Logical Messaging Session
+
+A physical connection can disappear while the logical conversation continues.
+
+## State That Should Survive
+
+- Session identity.
+- Message IDs.
+- Pending messages.
+- Acknowledgement progress.
+- Conversation ordering information.
+- Device synchronization state.
+
+Cryptographic endpoint state must also survive independently of the physical connection.
+
+---
+
+# 9. Message Envelope
+
+Every message needs metadata for routing and reliable delivery.
+
+## Illustrative Message Structure
+
+    {
+        "messageId": "msg-101",
+        "senderId": "user-A",
+        "recipientId": "user-B",
+        "deviceId": "device-01",
+        "conversationId": "chat-100",
+        "sequenceNumber": 42,
+        "timestamp": 1730000000,
+        "messageType": "TEXT",
+        "encryptedPayload": "<ciphertext>"
+    }
+
+This is an illustrative logical structure, not the actual WhatsApp wire schema.
+
+A production binary protocol would encode these fields more compactly.
+
+## Fields
+
+| Field | Purpose |
+|---|---|
+| Message ID | Identify the same logical message across retries |
+| Sender ID | Identify the sender |
+| Recipient ID | Route to the destination |
+| Device ID | Support device-specific delivery |
+| Conversation ID | Associate the message with a conversation |
+| Sequence Number | Support conversation ordering |
+| Timestamp | Provide temporal context |
+| Message Type | Distinguish text, media, receipts, etc. |
+| Encrypted Payload | Carry protected content |
+
+Some metadata may be protected differently depending on the protocol and privacy model.
+
+## Why Message ID Is Important
+
+Suppose Alice sends:
+
+    Message ID: 101
+    Message: Hello
+
+The server receives the message, but its acknowledgement is lost.
+
+Alice retries.
+
+The retried message must retain:
+
+    Message ID: 101
+
+If a new message ID were generated, the recipient might interpret the retry as a completely new message.
+
+Stable message IDs support:
+
+- Deduplication.
+- Idempotency.
+- Retry.
+- Receipt tracking.
+- Offline delivery.
+- Recovery after disconnection.
+
+## Protocol Versioning
+
+Protocols must also support:
+
+- New message types.
+- Older clients.
+- Feature detection.
+- Version negotiation.
+- Graceful fallback.
+
+Adding a new feature should not break basic messaging for older application versions.
+
+---
+
+# 10. Real-Time Message Delivery
+
+Consider Alice sending a message to Bob while both are online.
+
+## Step-by-Step Flow
+
+1. Alice types a message.
+2. Alice's client generates a message ID.
+3. Relevant ordering metadata is assigned.
+4. The client encrypts the message.
+5. The encrypted message is sent over the persistent connection.
+6. The connection server forwards the message to the routing service.
+7. The routing service identifies Bob's reachable devices.
+8. Required delivery state is persisted.
+9. The server acknowledges acceptance.
+10. The encrypted message is forwarded to Bob.
+11. Bob's device deduplicates and decrypts the message.
+12. Bob's device sends a delivery acknowledgement.
+13. Delivery state is communicated back to Alice.
+14. When Bob reads the message, a read receipt may be generated.
+
+## Message Flow
+
+    Alice
+      |
+      | Encrypt Message
+      v
+    Alice's Connection Server
+      |
+      v
+    Message Router
+      |
+      | Locate Bob's Connection
+      v
+    Bob's Connection Server
+      |
+      v
+    Bob's Device
+      |
+      | Deduplicate and Decrypt
+      v
+    Display Message
+
+## Connection Registry Example
+
+| Device | Connection Server |
+|---|---|
+| Alice Phone | CS1 |
+| Bob Phone | CS5 |
+| Bob Desktop | CS8 |
+
+The routing service can use this information to deliver messages without broadcasting them to every connection server.
+
+## Key Principle
+
+Messaging is recipient-specific routing.
+
+The infrastructure needs to know where the message should go, but does not need access to the plaintext message.
+
+---
+
+# 11. Offline Message Delivery
+
+Users are not always connected to the internet.
+
+They may be offline because of:
+
+- Airplane mode.
+- Poor cellular connectivity.
+- Device shutdown.
+- Background execution restrictions.
+- Network outages.
+- Extended inactivity.
+
+The system must retain messages until the recipient becomes reachable or the applicable retention policy expires.
+
+## Store-and-Forward Architecture
+
+Store-and-forward means:
+
+    Store now --> Forward later
+
+## Example
+
+Alice sends messages to Bob while Bob is offline.
+
+    Alice
+      |
+      v
+    Message Router
+      |
+      | Bob Unreachable
+      v
+    Bob's Pending Message Queue
+
+    Pending Messages:
+
+    M1
+    M2
+    M3
+
+When Bob reconnects:
+
+    Bob Reconnects
+          |
+          v
+    Retrieve Pending Messages
+          |
+          v
+    Deliver to Bob
+          |
+          v
+    Receive Acknowledgements
+          |
+          v
+    Mark Delivered / Cleanup
+
+## Personal Message Queue
+
+The course uses the mental model of a separate logical queue for every recipient.
+
+    User A --> [M1, M2, M3]
+
+    User B --> [M4, M5]
+
+    User C --> [M6, M7, M8]
+
+At billions of users, creating a separate physical queue or server for every user would be inefficient.
+
+Instead, logical queues can be implemented using distributed storage partitioned by recipient identity.
+
+## Example Partitioning Strategy
+
+    partition = hash(recipientId) % numberOfPartitions
+
+Multiple users can share a physical partition while maintaining independent pending-message streams.
+
+## Offline Storage Requirements
+
+- Durable writes.
+- Efficient append operations.
+- Recipient-based retrieval.
+- Ordered or cursor-based access.
+- Delivery acknowledgement tracking.
+- Retention policy.
+- Replication.
+- Cleanup of successfully delivered records.
+
+## Store-and-Forward vs Worker Queue
+
+| Worker Queue | Messaging Offline Queue |
+|---|---|
+| Tasks consumed by available workers | Messages delivered to specific users or devices |
+| Workers usually expected to remain available | Recipients may disappear for weeks |
+| Tasks can often be processed by any worker | Messages cannot be delivered to arbitrary users |
+| Processing throughput is a primary concern | Recipient-specific durability is critical |
+
+## Important Principle
+
+Presence information should optimize delivery, not determine whether a message is safely retained.
+
+Even a recipient believed to be online may disconnect before processing the message.
+
+---
+
+# 12. Message Receipts
+
+A message passes through several delivery stages.
+
+## Receipt State Machine
+
+    Created
+       |
+       v
+    Sent
+       |
+       v
+    Accepted by Server
+       |
+       v
+    Delivered to Recipient Device
+       |
+       v
+    Read by Recipient
+
+Each stage has a different meaning.
+
+| State | Meaning |
+|---|---|
+| Created | Message exists locally |
+| Sent | Sender attempted transmission |
+| Accepted | Service accepted responsibility for delivery |
+| Delivered | Destination device acknowledged receipt |
+| Read | Recipient read the message according to application semantics |
+
+## WhatsApp-Style Indicators
+
+| Indicator | General Meaning |
+|---|---|
+| Clock | Message has not yet completed sending |
+| Single Grey Tick | Message sent successfully to the service |
+| Double Grey Tick | Message delivered to the recipient |
+| Double Blue Tick | Message read, where read receipts apply |
+
+Exact group and multi-device semantics may vary.
+
+## Why Receipt States Are Separate
+
+Server acceptance does not mean the recipient received the message.
+
+The recipient may be offline.
+
+The device may have received the message but the acknowledgement may be lost.
+
+The recipient may read a message while disconnected and synchronize that state later.
+
+## Receipt Flow
+
+    Alice ---- Message ----> Server ---- Message ----> Bob
+
+    Alice <--- Receipt ---- Server <--- Delivery ACK -- Bob
+
+## Lost Receipt Example
+
+Bob receives message M1.
+
+Bob sends an acknowledgement.
+
+The acknowledgement is lost due to a network failure.
+
+The server may attempt delivery again.
+
+Bob recognizes M1 using its existing message ID and avoids showing a duplicate.
+
+Bob can acknowledge M1 again.
+
+## Monotonic Receipt Updates
+
+Receipt updates should generally move forward:
+
+    SENT --> ACCEPTED --> DELIVERED --> READ
+
+A delayed older acknowledgement should not incorrectly change a READ message back to DELIVERED.
+
+The precise state-merging rules depend on product and device semantics.
+
+## Key Principle
+
+Message delivery and observation of message delivery are different problems.
+
+---
+
+# 13. Message Ordering
+
+Distributed networks do not guarantee that application messages always arrive in the intended order.
+
+## Example
+
+Alice sends:
+
+    M1: Hello
+    M2: How are you?
+    M3: Are you free?
+
+Due to different network delays, Bob receives:
+
+    M2
+    M3
+    M1
+
+Without ordering metadata, Bob's conversation could appear incorrectly.
+
+## Solution: Sequence Information
+
+    M1 --> Sequence 101
+    M2 --> Sequence 102
+    M3 --> Sequence 103
+
+The receiving device uses sequence information to reconstruct the appropriate order.
+
+## Reorder Buffer
+
+Suppose the expected sequence number is 101.
+
+    Receive 102 --> Buffer
+    Receive 103 --> Buffer
+    Receive 101 --> Process 101
+                    Process 102
+                    Process 103
+
+Final order:
+
+    101, 102, 103
+
+## Missing Message Problem
+
+What if message 101 does not arrive for a long time?
+
+Two possible strategies:
+
+### Strategy 1: Strict Ordering
+
+Wait for the missing message before presenting later messages.
+
+Advantages:
+
+- Preserves visible ordering.
+- Avoids confusing conversation sequences.
+
+Disadvantages:
+
+- Increases perceived latency.
+- One missing message may delay several others.
+
+### Strategy 2: Prioritize Responsiveness
+
+Display available messages and reconcile the order when missing data arrives.
+
+Advantages:
+
+- Faster perceived delivery.
+- Conversation remains usable.
+
+Disadvantages:
+
+- Temporary ordering inconsistencies.
+
+## Timestamps vs Sequence Numbers
+
+Timestamps are helpful for temporal information, but device clocks may differ.
+
+Sequence numbers provide more explicit ordering within a defined message stream.
+
+The system must define the scope of the sequence:
+
+- Per sender.
+- Per device.
+- Per conversation.
+- Another explicitly ordered stream.
+
+Global ordering across every user and message is unnecessary and expensive.
+
+## Key Principle
+
+Transport arrival order and conversation presentation order are not necessarily the same.
+
+---
+
+# 14. Retry Mechanism
+
+Network failures are expected in mobile messaging.
+
+A message may fail because:
+
+- The sender loses connectivity.
+- The recipient disconnects.
+- A server becomes unavailable.
+- An acknowledgement is lost.
+- A network request times out.
+
+Retry allows the system to recover from temporary failures.
+
+## Why Continuous Retry Is Bad
+
+Retrying every second for an offline recipient could waste:
+
+- Server resources.
+- Network bandwidth.
+- Mobile battery.
+- Push notification capacity.
+
+A large number of clients retrying simultaneously can also create a retry storm.
+
+## Exponential Backoff
+
+Exponential backoff gradually increases the delay between retry attempts.
+
+Illustrative retry schedule:
+
+| Attempt | Delay |
+|---|---:|
+| 1 | 1 second |
+| 2 | 2 seconds |
+| 3 | 4 seconds |
+| 4 | 8 seconds |
+| 5 | 16 seconds |
+| 6 | 32 seconds |
+
+These values are examples, not WhatsApp production retry intervals.
+
+## Formula
+
+    delay = min(maxDelay, initialDelay × 2^attempt)
+
+A randomized jitter can be added so millions of clients do not retry at exactly the same time.
+
+## Retry With Reachability Information
+
+If the recipient is known to be offline:
+
+- Retain the message durably.
+- Avoid unnecessary frequent delivery attempts.
+- Resume delivery when the recipient reconnects.
+- Use push signaling where appropriate.
+
+## Retry Termination
+
+Retries should stop when:
+
+- The relevant delivery acknowledgement is received.
+- The retention period expires.
+- The message is cancelled or removed according to lifecycle policy.
+- A permanent failure is detected.
+
+## Important Rule
+
+Every retry of the same logical message must reuse the same message ID.
+
+---
+
+# 15. Message Deduplication
+
+Deduplication prevents the same logical message from being displayed multiple times.
+
+## Why Duplicates Occur
+
+- Lost acknowledgements.
+- Sender retries.
+- Server retries.
+- Connection recovery.
+- Multiple network paths.
+- Replayed pending messages.
+
+## Example
+
+Alice sends:
+
+    Message ID: M101
+    Content: Hello
+
+Bob receives M101.
+
+The acknowledgement is lost.
+
+The system sends M101 again.
+
+Without deduplication:
+
+    Hello
+    Hello
+
+With deduplication:
+
+    Hello
+
+## Deduplication Logic
+
+Conceptual pseudocode:
+
+    if messageId already exists:
+        acknowledge existing message
+        do not display again
+
+    else:
+        process message
+        persist message identity
+        acknowledge message
+        display message
+
+## Durable Deduplication
+
+A temporary in-memory set may not be sufficient.
+
+If the device restarts, previously processed message IDs could be forgotten.
+
+The receiving client should maintain enough durable state to handle realistic retry and recovery windows.
+
+## Idempotency
+
+An operation is idempotent when repeating the same logical operation does not create additional unwanted effects.
+
+For example:
+
+    Deliver message M101 once
+    Deliver message M101 again
+    Deliver message M101 again
+
+Expected user-visible outcome:
+
+    One message M101
+
+## Delivery Semantics
+
+A practical design may use:
+
+    At-least-once delivery attempts
+                +
+    Idempotent message processing
+                =
+    Effectively-once user-visible behavior
+
+True exactly-once network delivery is difficult in distributed systems.
+
+The objective is to prevent duplicate application-level effects.
+
+---
+
+# 16. Presence Management
+
+Presence describes whether a user or device appears reachable or active.
+
+Examples:
+
+- Online.
+- Offline.
+- Last seen.
+- Typing.
+- Recently active.
+
+## Presence Is an Estimate
+
+A device may appear online even when:
+
+- Its network connection has silently failed.
+- The application is suspended.
+- The device cannot process incoming data.
+- The network is experiencing packet loss.
+
+Therefore, presence is not proof of successful delivery.
+
+## Heartbeats
+
+A heartbeat is a lightweight periodic signal indicating that a connection may still be alive.
+
+    Client ---- Heartbeat ----> Server
+
+    Client <--- Response ------ Server
+
+If heartbeat signals stop, the server may mark the connection as potentially unavailable.
+
+## Presence Service Inputs
+
+- Active connections.
+- Recent heartbeats.
+- Application activity.
+- Connection history.
+- Push-related signals.
+- Device-specific status.
+
+## Presence vs Reachability
+
+Technical reachability and user-visible online status are different.
+
+A user may hide their online status through privacy settings while remaining technically reachable.
+
+## Failure Handling
+
+If presence says ONLINE but delivery fails:
+
+1. Preserve pending delivery state.
+2. Reevaluate the active connection.
+3. Use store-and-forward delivery.
+4. Retry when appropriate.
+
+## Battery Trade-Off
+
+Frequent heartbeats:
+
+- Improve failure detection.
+- Consume more bandwidth and battery.
+
+Less frequent heartbeats:
+
+- Reduce resource consumption.
+- Make presence information less fresh.
+
+---
+
+# 17. Push Notifications
+
+Mobile operating systems restrict continuous background execution.
+
+Applications may not always maintain an active foreground connection.
+
+## Push Notification Services
+
+The course references:
+
+- Apple Push Notification service (APNs).
+- Google push infrastructure, such as Firebase Cloud Messaging (FCM).
+
+## Push Notification Flow
+
+    Alice Sends Message
+           |
+           v
+    Messaging Service
+           |
+           v
+    Bob's Pending Message Store
+           |
+           v
+    Push Notification Service
+           |
+           v
+    Bob's Device
+           |
+           v
+    Reconnect / Retrieve Message
+
+## Important Principle
+
+Push notifications are a signaling or wake-up mechanism.
+
+They should not be the authoritative source of message-delivery correctness.
+
+Push delivery may be:
+
+- Delayed.
+- Restricted.
+- Throttled.
+- Dropped.
+- Affected by operating-system policies.
+
+The actual encrypted message should remain available through the normal reliable delivery mechanism.
+
+## Foreground vs Background
+
+| Foreground | Background |
+|---|---|
+| Active persistent connection | Connection may be suspended |
+| Immediate real-time events | Greater reliance on push signaling |
+| More direct server communication | Lower continuous network activity |
+
+The application must preserve the same logical conversation across both modes.
+
+---
+
+# 18. Group Messaging
+
+Group messaging introduces a one-to-many communication problem.
+
+A single message may need to reach hundreds of users and their devices.
+
+## Example
+
+Alice sends a message to a group containing 200 members.
+
+The system must identify the relevant destination members and devices.
+
+Some may be online.
+
+Others may be offline.
+
+## Group Fan-out
+
+Fan-out means distributing one logical event to multiple destinations.
+
+    Alice Sends Group Message
+                |
+                v
+        Group Messaging Service
+                |
+       +--------+--------+--------+
+       |        |        |        |
+       v        v        v        v
+      Bob      Carol    David    Emma
+
+Each recipient has an independent delivery outcome.
+
+## Responsibilities
+
+The group service must manage:
+
+- Group identity.
+- Membership.
+- Permissions.
+- Recipient resolution.
+- Fan-out processing.
+- Offline delivery.
+- Receipt aggregation.
+- Encryption-related membership changes.
+
+## Synchronous Fan-out Problem
+
+If the sender waits until every recipient receives the message:
+
+- One offline recipient can delay the sender.
+- Large groups increase latency.
+- Group failures affect the interactive experience.
+
+## Asynchronous Fan-out
+
+A better approach is:
+
+1. Accept the message durably.
+2. Acknowledge sender acceptance.
+3. Schedule recipient fan-out.
+4. Deliver to online devices.
+5. Retain messages for offline devices.
+6. Update recipient-specific receipt state.
+
+    Sender
+       |
+       v
+    Durable Acceptance
+       |
+       +------> Acknowledge Sender
+       |
+       v
+    Asynchronous Fan-out
+       |
+       v
+    Recipient Delivery Paths
+
+## Group Receipt Aggregation
+
+Suppose a group contains 200 members.
+
+Illustrative state:
+
+    Delivered: 150 members
+    Read:      100 members
+    Pending:    49 members
+    Sender:      1 member
+
+The backend may retain recipient-specific information while presenting an aggregated view to the sender.
+
+## Group Scaling Challenges
+
+- High fan-out volume.
+- Multiple devices per member.
+- Offline queues.
+- Membership changes.
+- Key distribution.
+- Receipt traffic.
+- Busy groups generating continuous messages.
+
+## Fan-out Scaling Example
+
+Assume:
+
+    1,000 group messages/second
+    200 members per group
+    199 destination members per message
+
+Potential recipient delivery operations:
+
+    1,000 × 199
+    = 199,000 recipient deliveries/second
+
+This excludes additional multi-device deliveries and receipt traffic.
+
+Group traffic can therefore amplify the original message rate significantly.
+
+---
+
+# 19. Multi-Device Synchronization
+
+A single user may access messaging through:
+
+- Mobile phone.
+- Desktop application.
+- Web application.
+- Other linked devices.
+
+## Example
+
+Bob has three active devices.
+
+    Bob Account
+         |
+      +--+----------+
+      |  |          |
+      v  v          v
+    Phone Desktop   Web
+
+Alice sends a message to Bob.
+
+The system must route protected content to Bob's applicable authorized devices according to the device-encryption model.
+
+## Synchronization Requirements
+
+- Incoming messages.
+- Outgoing messages.
+- Read state.
+- Conversation history.
+- Disappearing-message state.
+- Device registration.
+- Device removal.
+- Encryption key state.
+
+## Device-Level vs Account-Level State
+
+Device-level state:
+
+- Connection.
+- Delivery acknowledgement.
+- Device encryption session.
+- Synchronization cursor.
+
+Account-level state:
+
+- Conversation identity.
+- Linked devices.
+- User-visible read state.
+- Group memberships.
+
+These two types of state should not be collapsed into one flag.
+
+## Read Synchronization Example
+
+1. Bob receives a message on his phone and desktop.
+2. Bob reads the message on his phone.
+3. A read-state update is generated.
+4. The update is delivered to the desktop.
+5. Both devices converge on the appropriate user-visible state.
+
+## Device Removal
+
+Removing a linked device should:
+
+- Prevent future authorized delivery to that device.
+- Invalidate or update relevant device credentials.
+- Trigger required cryptographic state changes.
+- Remove unnecessary routing state.
+
+---
+
+# 20. End-to-End Encryption
+
+End-to-end encryption ensures that protected message content can be decrypted only by authorized endpoint devices.
+
+The service transports and stores encrypted messages without needing access to their plaintext content.
+
+## Without End-to-End Encryption
+
+    Alice
+      |
+      | Encrypted Transport
+      v
+    Server
+    Can Access Plaintext
+      |
+      | Encrypted Transport
+      v
+    Bob
+
+The server may decrypt and process the content.
+
+## With End-to-End Encryption
+
+    Alice
+      |
+      | Encrypt Locally
+      v
+    Ciphertext
+      |
+      v
+    Server
+    Cannot Read Protected Content
+      |
+      v
+    Ciphertext
+      |
+      | Decrypt Locally
+      v
+    Bob
+
+## HTTPS vs End-to-End Encryption
+
+| Transport Encryption | End-to-End Encryption |
+|---|---|
+| Protects client-server connection | Protects content between endpoints |
+| Server may access plaintext | Server does not need plaintext |
+| Protects against network interception | Also limits intermediary content access |
+| Example: HTTPS/TLS | Example: Secure messaging using Signal Protocol concepts |
+
+Transport encryption and end-to-end encryption can be used together.
+
+## Server Responsibilities Under E2EE
+
+The server can still:
+
+- Route encrypted messages.
+- Store offline ciphertext.
+- Maintain delivery metadata.
+- Distribute public key material.
+- Process receipts.
+- Manage group membership.
+- Store encrypted media.
+- Maintain connection infrastructure.
+
+The server does not need to:
+
+- Read message bodies.
+- Understand protected conversation content.
+- Compress plaintext media.
+- Maintain endpoint private keys.
+
+## Content vs Metadata
+
+End-to-end encryption does not automatically hide all metadata.
+
+Depending on the design, infrastructure may still need information such as:
+
+- Routing identifiers.
+- Delivery timing.
+- Device information.
+- Message size.
+- Delivery status.
+
+Content confidentiality and metadata privacy are related but distinct security objectives.
+
+---
+
+# 21. Signal Protocol
+
+The course identifies the Signal Protocol as the foundation for WhatsApp's end-to-end encrypted messaging model.
+
+The important concepts are:
+
+1. Initial key agreement.
+2. Public and private key ownership.
+3. Shared secret establishment.
+4. Continuous key evolution.
+5. Forward secrecy.
+6. Asynchronous communication.
+7. Group encryption.
+8. Identity verification.
+
+## Main Concepts
+
+| Concept | Purpose |
+|---|---|
+| X3DH | Establish initial shared cryptographic state |
+| Double Ratchet | Derive evolving message keys |
+| Forward Secrecy | Protect previously encrypted messages |
+| Sender Keys | Improve group encryption efficiency |
+| Safety Numbers | Verify contact encryption identities |
+
+These explanations represent the conceptual mechanisms taught in the course, not a complete cryptographic implementation specification.
+
+Production encryption should use established, reviewed cryptographic implementations rather than custom-designed cryptography.
+
+---
+
+# 22. X3DH Key Exchange
+
+X3DH stands for Extended Triple Diffie-Hellman.
+
+It addresses a fundamental problem:
+
+How can Alice establish an encrypted conversation with Bob when Bob is offline and they have never shared a secret before?
+
+## Initial Setup
+
+Bob installs the application.
+
+His device generates cryptographic key pairs.
+
+The device:
+
+- Retains private key material locally.
+- Publishes required public identity and prekey material to the service.
+
+## Public-Key Service
+
+    Bob's Device
+          |
+          | Publish Public Key Material
+          v
+    Public-Key Service
+
+The service makes the relevant public material available to other authorized clients.
+
+## First Message Flow
+
+    Alice
+      |
+      | Request Bob's Public Key Material
+      v
+    Public-Key Service
+      |
+      | Return Bob's Public Key Bundle
+      v
+    Alice's Device
+      |
+      | Establish Shared Cryptographic State
+      v
+    Encrypt First Message
+      |
+      v
+    Messaging Service
+      |
+      v
+    Bob Online or Offline
+
+When Bob receives the message, his device uses its corresponding private key material and the protocol information to reconstruct the shared cryptographic state.
+
+## Why X3DH Is Important
+
+Bob does not need to be online at the same time as Alice.
+
+This allows secure conversations to begin asynchronously.
+
+## Key Principle
+
+The service distributes public material, while endpoint private keys remain under endpoint control.
+
+The server should not need the resulting shared private secret to route messages.
+
+---
+
+# 23. Double Ratchet Algorithm
+
+After an initial shared secret is established, the conversation needs ongoing encryption-key management.
+
+Using the same static encryption key for every message would create unnecessary security risk.
+
+The Double Ratchet evolves cryptographic state as communication progresses.
+
+## Simplified Mental Model
+
+    Initial Shared Secret
+             |
+             v
+    Cryptographic State 1
+             |
+             +--> Message Key 1
+             |
+             v
+    Cryptographic State 2
+             |
+             +--> Message Key 2
+             |
+             v
+    Cryptographic State 3
+             |
+             +--> Message Key 3
+
+Different messages are protected using derived message keys rather than one permanently reused encryption key.
+
+## Why It Is Called Double Ratchet
+
+Conceptually, it combines:
+
+- A symmetric-key ratchet that derives new message keys.
+- A Diffie-Hellman ratchet that periodically introduces new shared cryptographic material.
+
+These mechanisms evolve the session state over time.
+
+## Benefits
+
+- Reduce exposure from reuse of a single message key.
+- Support forward secrecy.
+- Support recovery of security under appropriate conditions after new secret material is introduced.
+- Support ongoing encrypted communication.
+
+## Out-of-Order Messages
+
+Messages may arrive in this order:
+
+    Message 3
+    Message 1
+    Message 2
+
+Cryptographic state and transport ordering must be coordinated.
+
+Depending on the protocol implementation, the receiving device may:
+
+- Derive and temporarily retain skipped message keys.
+- Buffer ciphertext where necessary.
+- Process messages when the required cryptographic state is available.
+- Enforce limits to prevent unbounded memory consumption.
+
+## Important Architecture Lesson
+
+A transport retry should not accidentally become a new logical encrypted message with incorrectly advanced cryptographic state.
+
+Delivery identity and encryption state must work together.
+
+---
+
+# 24. Forward Secrecy
+
+Forward secrecy is a security property intended to protect past encrypted communications even if certain current cryptographic secrets are compromised.
+
+## Static Key Problem
+
+Imagine all messages are encrypted using the same long-lived key.
+
+    Key K --> Message 1
+    Key K --> Message 2
+    Key K --> Message 3
+
+If Key K is compromised, all recorded ciphertext protected by that key may become vulnerable.
+
+## Evolving Key Model
+
+    Key 1 --> Message 1
+    Key 2 --> Message 2
+    Key 3 --> Message 3
+
+When past message keys are securely discarded, compromising current key material should not automatically reveal all previous message keys.
+
+## Important Distinction
+
+Forward secrecy does not guarantee that every stored conversation remains protected if the entire endpoint is compromised.
+
+For example, an attacker who gains access to already decrypted local chat history may still read that history.
+
+## Key Principle
+
+Key evolution and secure disposal of obsolete cryptographic material reduce the impact of key compromise.
+
+---
+
+# 25. Sender Keys
+
+Group encryption introduces an efficiency challenge.
+
+Suppose Alice sends a message to a group containing 200 users.
+
+## Naive Pairwise Approach
+
+Encrypt the complete message separately for each of the other 199 members.
+
+    Message --> Encrypt for Bob
+            --> Encrypt for Carol
+            --> Encrypt for David
+            --> Encrypt for Emma
+            --> ...
+
+This creates substantial encryption and bandwidth overhead.
+
+## Sender Keys Approach
+
+The course introduces Sender Keys as a more efficient group-encryption model.
+
+Conceptually:
+
+1. A sender establishes sender-specific group cryptographic state.
+2. Required key material is distributed through individually protected channels.
+3. The sender encrypts a group message once.
+4. The encrypted payload is distributed to the group.
+5. Authorized members decrypt it using the corresponding sender key state.
+
+## Group Encryption Flow
+
+    Alice
+      |
+      | Encrypt Group Message Once
+      v
+    Group Ciphertext
+      |
+      v
+    Group Messaging Service
+      |
+      +----------+----------+
+      |          |          |
+      v          v          v
+     Bob       Carol      David
+      |          |          |
+      v          v          v
+    Decrypt    Decrypt    Decrypt
+
+## Advantages
+
+- Reduce repeated full-message encryption.
+- Reduce sender-side CPU overhead.
+- Improve bandwidth efficiency.
+- Improve scalability for large groups.
+
+The same ciphertext may still need to be delivered to many devices, so network fan-out does not disappear.
+
+## Membership Changes
+
+Suppose David leaves the group.
+
+David must not continue receiving future authorized group content or retain the ability to decrypt future messages using obsolete group key state.
+
+Therefore:
+
+- Update group membership.
+- Rotate affected future sender key material.
+- Distribute new state to authorized remaining devices.
+- Stop future delivery to the removed member.
+
+## Previously Received Messages
+
+Removing a member cannot automatically erase copies of content or keys that they already legitimately received.
+
+The product must define policies for previously shared media and history.
+
+## Key Principle
+
+Group membership is both a routing concern and a cryptographic security concern.
+
+---
+
+# 26. Safety Numbers
+
+Safety numbers are fingerprint-like representations of encryption identity.
+
+They help users verify that the public key associated with a contact belongs to the intended person.
+
+## Why Verification Is Needed
+
+When Alice retrieves Bob's public key material from the server, she must establish confidence that the material actually belongs to Bob.
+
+Unexpected key substitution could undermine the intended endpoint identity model.
+
+## Verification Process
+
+1. Alice opens the contact's security verification information.
+2. Bob opens the corresponding information.
+3. They compare the safety numbers or verification representation through an independent trusted interaction.
+4. Matching information provides evidence that their encryption identities agree.
+
+## Key Changes
+
+Encryption identity may change when:
+
+- A user changes devices.
+- The application is reinstalled.
+- Keys are regenerated.
+- Linked-device configuration changes according to the protocol.
+
+An unexpected change should be handled through appropriate verification or notification behavior.
+
+## Limitation
+
+Manual verification may not be performed by every user.
+
+Usable identity verification is therefore an important product-design challenge.
+
+---
+
+# 27. Media Sharing Architecture
+
+Media sharing is different from ordinary text messaging.
+
+Media includes:
+
+- Photos.
+- Videos.
+- Voice messages.
+- Documents.
+- Audio files.
+
+Media objects can be much larger than chat-message envelopes.
+
+## Problem With a Single Delivery Path
+
+If large files travel through the same processing path as small text messages:
+
+- Uploads can delay chat messages.
+- Large files consume connection bandwidth.
+- Slow networks degrade conversation responsiveness.
+- Failed uploads can affect unrelated messaging operations.
+
+## Solution: Separate Data Paths
+
+The architecture separates:
+
+1. Chat-message metadata path.
+2. Bulk media-transfer path.
+
+## Media Flow
+
+    Sender Device
+         |
+         +-------- Chat Metadata --------+
+         |                               |
+         v                               v
+    Encrypt Media                 Messaging Service
+         |                               |
+         v                               v
+    Media Upload Service            Recipient Device
+         |
+         v
+    Encrypted Object Storage
+         |
+         v
+    Recipient Downloads Media
+         |
+         v
+    Recipient Decrypts Locally
+
+## Step-by-Step Media Sharing
+
+1. Alice selects a photo.
+2. Alice's device prepares or compresses the photo.
+3. The device generates appropriate media encryption material.
+4. The photo is encrypted locally.
+5. The encrypted object is uploaded.
+6. A lightweight chat message carries media-sharing information.
+7. The chat message reaches Bob independently of the full file transfer.
+8. Bob obtains protected media-access and decryption information.
+9. Bob downloads the encrypted media when available.
+10. Bob decrypts it locally.
+
+The design must represent whether an upload is pending, complete, or failed if metadata arrives before the object is ready.
+
+## Control Plane vs Data Plane
+
+| Control Plane | Data Plane |
+|---|---|
+| Chat metadata | Encrypted media bytes |
+| Receipt state | Upload and download |
+| Object references | Large file transfers |
+| Media availability state | Object storage and retrieval |
+| Small, latency-sensitive events | Larger, bandwidth-intensive operations |
+
+---
+
+# 28. Client-Side Compression
+
+End-to-end encryption changes where media processing can occur.
+
+The service cannot inspect protected media content.
+
+Therefore, media optimization should happen before encryption.
+
+## Correct Order
+
+    Original Media
+          |
+          v
+    Compress / Optimize
+          |
+          v
+    Encrypt Locally
+          |
+          v
+    Upload Ciphertext
+
+## Incorrect Assumption
+
+    Encrypt Media
+          |
+          v
+    Upload
+          |
+          v
+    Server Compresses Plaintext Media
+
+This conflicts with the end-to-end encryption trust model.
+
+Encrypted ciphertext generally provides little opportunity for normal content-aware compression.
+
+## Example
+
+The course provides an illustrative photo compression example:
+
+    Original Photo = 20 MB
+    Compressed Photo = 2 MB
+
+Data reduction:
+
+    (20 - 2) / 20 × 100
+    = 90%
+
+Actual compression depends on media format, original quality, and client settings.
+
+## Photo Mode vs Document Mode
+
+| Photo Mode | Document Mode |
+|---|---|
+| May reduce image quality | Generally preserves original bytes |
+| Smaller transfer size | Larger transfer size |
+| Faster upload and download | Higher fidelity |
+| Reduced mobile data usage | Useful for exact file preservation |
+
+## Video Compression
+
+Videos create additional challenges due to:
+
+- Larger sizes.
+- Different device capabilities.
+- Variable network bandwidth.
+- Quality preferences.
+
+The course suggests that clients may prepare suitable quality representations before encryption.
+
+Exact codecs, resolutions, and bitrate strategies are implementation choices.
+
+---
+
+# 29. Encrypted Media Storage
+
+Large encrypted media objects can be stored in distributed object storage.
+
+Possible architectural technologies include:
+
+- Amazon S3.
+- Azure Blob Storage.
+- Google Cloud Storage.
+- Custom distributed object storage.
+
+These are example implementation options, not claims about WhatsApp's actual infrastructure.
+
+## Storage Flow
+
+    Sender Device
+         |
+         v
+    Encrypt Media
+         |
+         v
+    Object Storage
+         |
+         v
+    Store Encrypted Blob
+
+The service stores ciphertext rather than readable media.
+
+## Regional Distribution
+
+Encrypted objects may be replicated across appropriate geographical regions.
+
+    Encrypted Object
+            |
+       +----+----+
+       |         |
+       v         v
+    Region A   Region B
+
+Benefits:
+
+- Lower retrieval latency.
+- Improved availability.
+- Better failure recovery.
+- Reduced long-distance transfer.
+
+Regional placement must also respect applicable data-location policies.
+
+## Object Metadata
+
+The service may need:
+
+- Object identifier.
+- Object size.
+- Storage location.
+- Upload status.
+- Expiration state.
+- Transfer integrity information.
+
+Decryption material should be protected for authorized endpoints.
+
+## Media Deduplication Challenges
+
+Two identical plaintext files may produce different ciphertext when encrypted with different keys or randomness.
+
+Consequently, plaintext-equality-based server deduplication becomes difficult.
+
+However, the same already-encrypted object can be reused for authorized recipients when the protocol permits it.
+
+## CDN Considerations
+
+A CDN can technically cache encrypted bytes without understanding their content.
+
+However, private conversation-specific media has a different access pattern from popular public YouTube videos.
+
+The service cannot perform ordinary plaintext-dependent:
+
+- Transcoding.
+- Image resizing.
+- Content-based compression.
+- Semantic media analysis.
+
+The course therefore emphasizes distributed encrypted storage and geographically suitable retrieval rather than popularity-based global caching.
+
+---
+
+# 30. Encrypted Previews
+
+Downloading a full media file may be expensive on a slow network.
+
+A user should be able to see a small preview before downloading the complete object.
+
+## Preview Generation
+
+The sender device generates a small thumbnail or preview.
+
+    Original Photo
+          |
+          +--> Small Preview
+          |         |
+          |         v
+          |    Encrypt Preview
+          |
+          +--> Full Media
+                    |
+                    v
+               Encrypt Media
+
+## Recipient Flow
+
+1. Receive media-message metadata.
+2. Receive or retrieve encrypted preview.
+3. Decrypt preview locally.
+4. Display thumbnail.
+5. Download full media when requested or permitted by policy.
+6. Decrypt full media.
+
+## Benefits
+
+- Faster perceived response.
+- Reduced initial data usage.
+- Better experience on slow networks.
+- Reduced unnecessary downloads.
+- Preserved content confidentiality.
+
+## Key Principle
+
+Progressive media presentation does not require the server to generate plaintext previews.
+
+---
+
+# 31. Streaming Decryption
+
+Voice messages should begin playback quickly.
+
+Downloading the entire encrypted audio file before playback may create unnecessary delay.
+
+## Streaming Flow
+
+    Encrypted Audio Storage
+              |
+              v
+       Download Portions
+              |
+              v
+       Verify and Decrypt
+              |
+              v
+        Audio Playback
+
+The device can begin playback once sufficient valid, verified audio data is available.
+
+## Benefits
+
+- Lower playback startup latency.
+- Reduced waiting time.
+- Better handling of slow networks.
+- Progressive audio consumption.
+
+## Implementation Requirements
+
+- Progressive downloading.
+- Suitable authenticated encryption format.
+- Integrity verification.
+- Buffer management.
+- Playback synchronization.
+- Recovery from interrupted transfers.
+
+Unverified plaintext should not be released for playback merely to make streaming faster.
+
+## Resumable Transfers
+
+Large uploads and downloads should preserve progress where appropriate.
+
+Example:
+
+    Total file size: 50 MB
+    Successfully uploaded: 30 MB
+    Network disconnects
+    Remaining data: 20 MB
+
+A resumable upload can continue from verified completed portions instead of restarting the entire transfer.
+
+Exact transfer chunk sizes and resume protocols are implementation choices.
+
+---
+
+# 32. Group Media Sharing
+
+Uploading the same large file separately for every group member would be inefficient.
+
+## Naive Approach
+
+A 10 MB video is sent to a group containing 200 members.
+
+Uploading a separate full file for each of 199 recipients would require:
+
+    10 MB × 199
+    = 1,990 MB
+
+Approximately 1.99 GB of sender upload.
+
+## Efficient Approach
+
+1. Encrypt the media object once.
+2. Upload one encrypted object.
+3. Distribute relevant protected media key information.
+4. Allow authorized recipients to retrieve the shared ciphertext.
+
+    Sender
+       |
+       v
+    One Encrypted Media Object
+       |
+       v
+    Object Storage
+       |
+       +----------+----------+
+       |          |          |
+       v          v          v
+      Bob       Carol      David
+
+## Benefits
+
+- Reduced sender upload bandwidth.
+- Reduced repeated encryption work.
+- Reduced duplicate media storage.
+- Improved group-media scalability.
+
+## Important Distinction
+
+One shared upload does not mean one total download.
+
+If 199 recipients download a 10 MB object, aggregate recipient download traffic can still approach:
+
+    199 × 10 MB
+    = 1,990 MB
+
+## Media Authorization
+
+Knowing the encrypted object location should not be enough to decrypt its content.
+
+The recipient also needs the appropriate protected decryption material.
+
+---
+
+# 33. Offline Backlog Recovery
+
+Consider a user who has been offline for three weeks.
+
+The user has:
+
+- 5,000 pending messages.
+- Hundreds of photos.
+- Several videos.
+- Multiple active group conversations.
+
+Downloading everything immediately could overwhelm the device.
+
+## Problems
+
+- High mobile-data usage.
+- Battery consumption.
+- Memory pressure.
+- Slow application startup.
+- Increased storage consumption.
+- Delayed access to recent conversations.
+
+## Solution: Staged Backlog Delivery
+
+The course recommends delivering recent communication first and backfilling older content progressively.
+
+### Stage 1: Restore Connectivity
+
+- Resume logical session.
+- Authenticate the device.
+- Restore delivery cursors.
+
+### Stage 2: Recover Recent Messages
+
+- Deliver recent conversation metadata.
+- Process recent text messages.
+- Restore relevant conversation state.
+
+### Stage 3: Deliver Older Messages
+
+- Retrieve older messages in chunks.
+- Pace processing according to device capacity.
+- Maintain deduplication and ordering state.
+
+### Stage 4: Retrieve Media
+
+- Download encrypted previews.
+- Defer full-resolution media.
+- Apply user and network download preferences.
+
+## Example Pipeline
+
+    User Reconnects
+          |
+          v
+    Resume Logical Session
+          |
+          v
+    Recent Message Recovery
+          |
+          v
+    conversation becomes usable
+          |
+          v
+    Older Message Backfill
+          |
+          v
+    Preview Retrieval
+          |
+          v
+    Optional Full Media Download
+
+## Key Principle
+
+Make the conversation usable early rather than waiting for complete historical recovery.
+
+Recent-first presentation must still respect cryptographic prerequisites and required ordering semantics.
+
+---
+
+# 34. Database and Storage Design
+
+Different types of state have different access patterns.
+
+A single database is not necessarily the best choice for every component.
+
+The following schemas and technologies are illustrative system-design choices.
+
+They do not represent confirmed WhatsApp production schemas.
+
+## User Storage
+
+| Field | Description |
+|---|---|
+| userId | Unique account identifier |
+| profileMetadata | User profile information |
+| createdAt | Account creation time |
+| privacySettings | Visibility preferences |
+
+## Device Storage
+
+| Field | Description |
+|---|---|
+| deviceId | Unique device identifier |
+| userId | Associated user |
+| deviceStatus | Registration status |
+| publicKeyMetadata | Public encryption material |
+| lastActiveAt | Recent activity information |
+
+Private encryption keys remain on authorized endpoints.
+
+## Pending Message Storage
+
+| Field | Description |
+|---|---|
+| recipientId | Destination account |
+| deviceId | Destination device when applicable |
+| messageId | Logical message identity |
+| conversationId | Conversation reference |
+| sequenceNumber | Ordering information |
+| encryptedPayload | Protected message content |
+| createdAt | Message creation or acceptance time |
+| deliveryState | Pending or acknowledged state |
+| expiresAt | Lifecycle expiration |
+
+## Group Storage
+
+| Field | Description |
+|---|---|
+| groupId | Unique group identifier |
+| groupMetadata | Group information |
+| createdAt | Group creation time |
+| membershipVersion | Membership state version |
+
+## Group Membership Storage
+
+| Field | Description |
+|---|---|
+| groupId | Associated group |
+| userId | Group member |
+| role | Member or administrator |
+| joinedAt | Membership start time |
+| membershipStatus | Current membership state |
+
+## Receipt Storage
+
+| Field | Description |
+|---|---|
+| messageId | Associated message |
+| recipientId | Recipient account |
+| deviceId | Relevant receiving device |
+| receiptState | Accepted, delivered, or read |
+| updatedAt | Latest state transition |
+
+## Media Storage Metadata
+
+| Field | Description |
+|---|---|
+| mediaId | Unique media object identifier |
+| objectLocation | Encrypted blob reference |
+| encryptedSize | Stored object size |
+| uploadStatus | Transfer availability state |
+| createdAt | Object creation time |
+| expiresAt | Lifecycle policy |
+
+## Possible Storage Technologies
+
+| Data Type | Possible Technology |
+|---|---|
+| Account Data | Relational or distributed database |
+| Session Directory | Distributed in-memory key-value store |
+| Presence State | Redis or similar short-lived state store |
+| Pending Messages | Cassandra, ScyllaDB, DynamoDB, or similar distributed store |
+| Group Membership | Distributed SQL or NoSQL database |
+| Asynchronous Processing | Kafka or another event-streaming platform |
+| Media Objects | Distributed object storage |
+| Endpoint Keys | Secure device-local storage |
+
+Technology selection depends on consistency, query patterns, throughput, latency, and operational constraints.
+
+---
+
+# 35. Role of Kafka in a Messaging Architecture
+
+Kafka is an optional architectural tool for asynchronous backend event processing.
+
+The course does not establish that WhatsApp uses Kafka for these specific components.
+
+## Where Kafka Could Help
+
+- Group fan-out jobs.
+- Receipt processing.
+- Delivery-state changes.
+- Asynchronous cleanup.
+- Media lifecycle events.
+- Operational monitoring pipelines.
+- Internal service communication.
+
+## Example
+
+    Message Routing Service
+                |
+                v
+           Kafka Topic
+                |
+       +--------+--------+
+       |        |        |
+       v        v        v
+    Group     Receipt   Monitoring
+    Workers   Workers   Consumers
+
+## Kafka Partitioning
+
+Messages can be partitioned using a selected key.
+
+For example:
+
+    partitionKey = conversationId
+
+This may help preserve processing order within a partition.
+
+However, Kafka ordering is partition-local.
+
+It does not automatically guarantee complete end-to-end conversation ordering across producers, devices, retries, and downstream services.
+
+## Why Kafka Alone Is Not Enough
+
+Kafka does not automatically solve:
+
+- Persistent client connections.
+- User-specific offline retrieval.
+- Endpoint encryption.
+- Message deduplication on devices.
+- Session resumption.
+- Multi-device synchronization.
+- Recipient delivery acknowledgements.
+- Long-term pending-message lifecycle.
+
+## Important Distinction
+
+Kafka is useful for backend event streaming and asynchronous processing.
+
+A recipient-specific pending-message store is responsible for messages that must remain available until a particular recipient reconnects.
+
+They solve related but different problems.
+
+---
+
+# 36. Scalability Strategies
+
+## 36.1 Horizontal Scaling
+
+Add more server instances as traffic grows.
+
+Suitable components include:
+
+- Connection servers.
+- Routing services.
+- Receipt processors.
+- Group fan-out workers.
+- Media upload services.
+
+    Load Balancer
+          |
+      +---+---+
+      |   |   |
+      v   v   v
+      S1  S2  S3
+
+## 36.2 Database Sharding
+
+Divide data across multiple partitions.
+
+Possible partition keys:
+
+- User ID.
+- Recipient ID.
+- Conversation ID.
+- Group ID.
+
+Example:
+
+    shard = hash(recipientId) % shardCount
+
+This simple formula illustrates partitioning. Production systems need strategies for adding shards and avoiding expensive redistribution.
+
+## Risks
+
+- Uneven traffic distribution.
+- Hot partitions.
+- Large active groups.
+- Cross-shard operations.
+- Rebalancing complexity.
+
+## 36.3 Replication
+
+Maintain multiple copies of important state.
+
+    Primary / Leader
+           |
+      +----+----+
+      |         |
+      v         v
+    Replica  Replica
+
+Replication can improve:
+
+- Durability.
+- Availability.
+- Failure recovery.
+
+The acknowledgement policy must match the required durability guarantees.
+
+## 36.4 Asynchronous Processing
+
+Avoid blocking user interactions on background work.
+
+Examples:
+
+- Group fan-out.
+- Media transfer.
+- Receipt aggregation.
+- Expired-message cleanup.
+- Older-history backfill.
+
+## 36.5 Caching
+
+Possible frequently accessed state:
+
+- Session routing information.
+- Group membership.
+- Public profile metadata.
+- Presence estimates.
+
+Caching introduces stale-state risks.
+
+Security-sensitive membership changes and recipient authorization must not rely blindly on stale cached information.
+
+## 36.6 Geographic Distribution
+
+Deploy infrastructure closer to users.
+
+Benefits:
+
+- Lower network latency.
+- Reduced cross-region traffic.
+- Better regional failure recovery.
+- Improved global availability.
+
+## 36.7 Backpressure
+
+When downstream services become overloaded, upstream components must regulate work.
+
+Possible techniques:
+
+- Bounded queues.
+- Rate limits.
+- Controlled worker concurrency.
+- Retry pacing.
+- Per-recipient backlog limits.
+- Reconnect admission controls.
+
+Backpressure prevents a temporary overload from becoming a system-wide failure.
+
+## 36.8 Reliability-Based Prioritization
+
+Prioritize durable communication over ephemeral events during overload.
+
+Example priority order:
+
+1. Durable text-message acceptance and routing.
+2. Delivery and read-state convergence.
+3. Recent backlog recovery.
+4. Older-history backfill.
+5. Full media transfers.
+6. Transient typing or presence events.
+
+The precise priority policy depends on the product.
+
+---
+
+# 37. Failure Handling
+
+Distributed systems must treat failures as normal operating conditions.
+
+## Scenario 1: Connection Server Failure
+
+Problem:
+
+A connection server crashes while serving thousands of users.
+
+Solution:
+
+- Clients reconnect through load-balanced infrastructure.
+- Authenticate and resume logical sessions.
+- Update the connection registry.
+- Recover pending messages from durable storage.
+- Deduplicate replayed messages.
+
+Important:
+
+Offline messages must not exist only inside connection-server memory.
+
+## Scenario 2: Recipient Disconnects During Delivery
+
+Problem:
+
+The message was forwarded, but the recipient disconnected before acknowledging it.
+
+Solution:
+
+- Keep delivery state pending.
+- Retry using the same message ID.
+- Deliver on reconnection.
+- Deduplicate if the first attempt actually succeeded.
+
+## Scenario 3: Lost Sender Acknowledgement
+
+Problem:
+
+The server accepted a message, but the sender did not receive confirmation.
+
+Solution:
+
+- Sender retries using the same message ID.
+- Server recognizes the existing logical message.
+- Return the appropriate existing acceptance state.
+- Avoid creating duplicate delivery records.
+
+## Scenario 4: Recipient Offline for Weeks
+
+Solution:
+
+- Retain encrypted pending messages according to lifecycle policy.
+- Use paced backlog recovery.
+- Prioritize recent communication.
+- Defer full media downloads.
+- Track progress using delivery cursors.
+
+## Scenario 5: Large Media Upload Fails
+
+Solution:
+
+- Preserve completed upload progress where supported.
+- Retry the independent media transfer.
+- Update media availability state.
+- Keep ordinary text messaging operational.
+
+## Scenario 6: Push Notification Failure
+
+Solution:
+
+- Retain pending encrypted messages.
+- Do not mark messages delivered based only on push signaling.
+- Recover messages during normal reconnection.
+- Retry signaling according to policy.
+
+## Scenario 7: Group Member Leaves
+
+Solution:
+
+- Update authoritative membership.
+- Stop future delivery to the departed member.
+- Rotate affected future group encryption state.
+- Distribute new state to remaining authorized devices.
+
+## Scenario 8: Encryption State Mismatch
+
+Solution:
+
+- Follow secure-session recovery procedures.
+- Handle skipped or out-of-order message keys appropriately.
+- Surface identity changes when relevant.
+- Fail closed rather than transmitting plaintext as a fallback.
+
+## Scenario 9: Reconnection Storm
+
+Millions of devices may reconnect simultaneously after a network outage.
+
+Possible protections:
+
+- Exponential backoff with jitter.
+- Connection admission controls.
+- Load balancing.
+- Staged session recovery.
+- Prioritized recent-message delivery.
+- Controlled backlog processing.
+
+## Core Failure-Isolation Principle
+
+A failure in one subsystem should not unnecessarily break unrelated communication.
+
+Examples:
+
+- Media failure should not stop text messaging.
+- Push failure should not destroy pending messages.
+- Receipt failure should not duplicate user-visible messages.
+- Connection failure should not erase logical message state.
+- Group backlog should not block unrelated conversations.
+
+---
+
+# 38. Monitoring and Observability
+
+A large-scale messaging system needs visibility without inspecting plaintext user messages.
+
+## Connection Metrics
+
+- Concurrent active connections.
+- Session establishment success rate.
+- Reconnection rate.
+- Session resumption success rate.
+- Heartbeat failures.
+- Connection-server memory.
+- Connection-server saturation.
+- Network transition recovery time.
+
+## Message Delivery Metrics
+
+- Sender-to-server acceptance latency.
+- Server-to-device delivery latency.
+- End-to-end delivery latency.
+- Message delivery success rate.
+- Retry rate.
+- Duplicate-message rate.
+- Ordering-gap frequency.
+- Receipt propagation delay.
+
+## Offline Queue Metrics
+
+- Pending-message count.
+- Oldest pending message age.
+- Queue growth rate.
+- Backlog recovery throughput.
+- Recent-message recovery time.
+- Expired-message cleanup rate.
+
+## Group Metrics
+
+- Fan-out latency.
+- Recipient delivery operations per second.
+- Fan-out backlog.
+- Hot group partitions.
+- Receipt aggregation delay.
+- Membership update propagation.
+
+## Encryption Metrics
+
+- Initial key-establishment failures.
+- Undecryptable-message rate.
+- Key-state synchronization failures.
+- Group key-distribution failures.
+- Device recovery failures.
+- Unexpected identity-change events.
+
+## Media Metrics
+
+- Upload success rate.
+- Download success rate.
+- Upload completion latency.
+- Resumable-transfer success rate.
+- Preview availability.
+- Playback startup latency.
+- Encrypted storage growth.
+- Media download abandonment.
+
+## Latency Percentiles
+
+Average latency alone may hide poor experiences.
+
+Useful percentiles include:
+
+- P50: Median latency.
+- P95: 95% of operations finish within this latency.
+- P99: 99% of operations finish within this latency.
+
+For messaging, tail latency matters because even a small percentage of delayed messages can affect many users.
+
+## Queue Depth vs Queue Age
+
+Queue depth tells us how many pending messages exist.
+
+Queue age tells us how long they have remained pending.
+
+A small number of extremely old pending records may reveal a different problem from a short-lived traffic spike.
+
+Offline-user behavior should also be distinguished from actual infrastructure delivery failures.
+
+---
+
+# 39. Security Considerations
+
+## Authentication
+
+The system must verify the identities of users and registered devices.
+
+## Authorization
+
+Users should only access conversations, groups, and device operations they are authorized to use.
+
+## Transport Security
+
+Protect network communication using established secure transport mechanisms.
+
+## End-to-End Encryption
+
+Protect message and media content from intermediate infrastructure access.
+
+## Secure Key Storage
+
+Private cryptographic material should remain in appropriate endpoint-controlled secure storage.
+
+## Identity Verification
+
+Allow contacts to detect unexpected encryption-identity changes.
+
+## Replay and Duplicate Protection
+
+Use protocol-level security controls together with stable logical message identities.
+
+## Group Membership Security
+
+Membership changes must affect:
+
+- Routing authorization.
+- Future encryption key distribution.
+- Access to future group communication.
+
+## Media Security
+
+- Compress before encryption.
+- Store encrypted objects.
+- Protect decryption material.
+- Verify integrity.
+- Apply appropriate access and lifecycle policies.
+
+## Encrypted Backups
+
+Backups introduce a recovery challenge.
+
+A user changing devices may want to restore previous conversation history.
+
+The design must balance:
+
+- Recovery convenience.
+- Endpoint key ownership.
+- Protection against unauthorized recovery.
+- Backup confidentiality.
+
+If a user loses the required backup recovery secrets, strong encryption may prevent even the service from restoring the protected history.
+
+## Disappearing Messages
+
+Disappearing-message behavior requires lifecycle coordination across:
+
+- Sender devices.
+- Recipient devices.
+- Offline message stores.
+- Linked devices.
+- Media storage.
+- Backup systems.
+
+Deletion policies cannot guarantee removal of external copies that recipients have already created.
+
+## Operational Privacy
+
+Application logs and monitoring systems should avoid collecting:
+
+- Plaintext message bodies.
+- Private encryption keys.
+- Shared cryptographic secrets.
+- Unnecessary sensitive metadata.
+
+---
+
+# 40. Architecture Trade-Offs
+
+| Design Decision | Benefit | Trade-Off |
+|---|---|---|
+| Persistent Connections | Immediate communication | Memory and battery usage |
+| Custom Binary Protocol | Lower wire overhead | Engineering complexity |
+| Session Resumption | Fast network recovery | Additional session-state management |
+| Durable Offline Storage | Reliable delayed delivery | Storage cost |
+| Strong Acknowledgements | Accurate delivery tracking | Additional network traffic |
+| Strict Ordering | Coherent presentation | Increased waiting during gaps |
+| Exponential Backoff | Reduced retry overload | Longer later retry delays |
+| Accurate Presence | Better routing decisions | Signaling cost |
+| Asynchronous Fan-out | Responsive sender experience | Eventual recipient delivery |
+| Multi-Device Support | Better usability | Increased routing and encryption complexity |
+| End-to-End Encryption | Content privacy | Limited server-side content processing |
+| Client-Side Compression | Reduced media bandwidth | Mobile CPU and battery cost |
+| Encrypted Previews | Fast media experience | Additional metadata and client processing |
+| Regional Replication | Availability and lower latency | Storage and replication cost |
+| Recent-First Recovery | Responsive application startup | Temporary historical incompleteness |
+| Long Retention | Better offline recovery | Increased storage cost |
+| Encrypted Backups | Protected recovery | Key-recovery complexity |
+
+---
+
+# 41. Capacity and Cost Reasoning
+
+## Text Storage
+
+Assume for illustration:
+
+    Messages per day = 100 billion
+    Average stored record size = 1 KB
+
+Raw daily message data:
+
+    100 billion × 1 KB
+    = 100 TB/day
+
+This is an illustrative full-volume calculation.
+
+Actual offline storage depends on:
+
+- Percentage of messages requiring pending retention.
+- Retention duration.
+- Message-envelope size.
+- Device-level fan-out.
+- Replication.
+- Indexing overhead.
+- Cleanup behavior.
+
+## Media Storage
+
+Assume:
+
+    Attachment-containing messages = 30 billion/day
+
+Exact storage cannot be estimated without the attachment distribution.
+
+For example:
+
+- Photos may average 2 MB.
+- Videos may average 10 MB.
+- Voice messages may average 100 KB.
+
+A change in the proportion of videos can dramatically increase storage and network usage.
+
+## Group Delivery Cost
+
+One logical message may produce:
+
+    Number of recipients × Average destination devices
+
+delivery operations.
+
+The system must distinguish:
+
+- Original message throughput.
+- Recipient delivery throughput.
+- Device delivery throughput.
+- Receipt throughput.
+- Media upload and download throughput.
+
+## Connection Cost
+
+Connection infrastructure scales primarily with:
+
+- Concurrent connections.
+- Memory per connection.
+- Heartbeat frequency.
+- Reconnection frequency.
+- Session recovery work.
+
+Message throughput alone is insufficient for estimating connection-server capacity.
+
+---
+
+# 42. Complete End-to-End Architecture
+
+## Logical System Architecture
+
+    +------------------+
+    |   Sender Client  |
+    |------------------|
+    | Local Message ID |
+    | Encryption       |
+    | Media Preparation|
+    +--------+---------+
+             |
+             | Persistent Connection
+             v
+    +------------------+
+    |  Load Balancer   |
+    +--------+---------+
+             |
+             v
+    +------------------+
+    | Connection Server|
+    +--------+---------+
+             |
+             v
+    +------------------+
+    |  Message Router  |
+    +--------+---------+
+             |
+       +-----+--------------------+
+       |                          |
+       v                          v
+    Online Routing          Offline Message Store
+       |                          |
+       v                          v
+    Recipient CS            Push / Reconnection
+       |                          |
+       +------------+-------------+
+                    |
+                    v
+           +------------------+
+           | Recipient Client |
+           |------------------|
+           | Deduplication    |
+           | Ordering         |
+           | Decryption       |
+           +--------+---------+
+                    |
+                    v
+                Receipts
+
+Supporting services:
+
+    Session Registry
+    Presence Service
+    Public-Key Service
+    Group Membership Service
+    Group Fan-out Service
+    Receipt Processing
+    Multi-Device Synchronization
+    Monitoring and Lifecycle Management
+
+Independent media pipeline:
+
+    Sender Device
+          |
+          v
+    Compress and Encrypt
+          |
+          v
+    Media Upload Service
+          |
+          v
+    Encrypted Object Storage
+          |
+          v
+    Media Download Service
+          |
+          v
+    Recipient Device
+          |
+          v
+    Local Verification and Decryption
+
+---
+
+# 43. Complete Text Message Lifecycle
+
+Suppose Alice sends "Hello" to Bob.
+
+## Step 1: Message Creation
+
+Alice types:
+
+    Hello
+
+## Step 2: Message Identity
+
+The client generates:
+
+    messageId = M101
+
+## Step 3: Ordering Metadata
+
+The client assigns relevant conversation sequence information.
+
+    sequenceNumber = 42
+
+## Step 4: Encryption
+
+Alice's device encrypts the message using the appropriate endpoint cryptographic state.
+
+## Step 5: Transmission
+
+The encrypted record travels over the active persistent connection.
+
+## Step 6: Service Acceptance
+
+The server validates the message envelope and durably accepts the required delivery responsibility.
+
+## Step 7: Recipient Routing
+
+The routing service identifies Bob's account and authorized device destinations.
+
+## Step 8: Online or Offline Decision
+
+If Bob is reachable:
+
+    Forward to Bob's active connection.
+
+If Bob is unavailable:
+
+    Retain in pending-message storage.
+
+## Step 9: Recipient Processing
+
+Bob's device:
+
+- Receives the encrypted record.
+- Checks message identity.
+- Handles relevant ordering.
+- Validates and decrypts the content.
+- Persists required local state.
+- Displays the message.
+
+## Step 10: Delivery Receipt
+
+Bob's device sends a delivery acknowledgement.
+
+## Step 11: Read Receipt
+
+When Bob reads the message, a read-state event may be generated according to applicable privacy and product semantics.
+
+## Step 12: Synchronization
+
+Relevant state is synchronized across Alice's and Bob's applicable linked devices.
+
+## Step 13: Cleanup
+
+Pending delivery records are cleaned up once the required delivery and retention conditions are satisfied.
+
+---
+
+# 44. Complete Media Message Lifecycle
+
+Suppose Alice sends a photo to Bob.
+
+1. Alice selects a photo.
+2. The device compresses the photo according to selected quality.
+3. The device generates a preview.
+4. Appropriate media encryption material is generated.
+5. The full photo is encrypted.
+6. The preview is encrypted.
+7. Encrypted media upload begins.
+8. Lightweight chat metadata is sent through the messaging path.
+9. Bob receives the media-message metadata.
+10. Bob decrypts the available preview information.
+11. Bob sees the media item in the conversation.
+12. Once available, Bob downloads the encrypted full media.
+13. Bob verifies and decrypts the media locally.
+14. Media transfer state is updated independently.
+15. Storage cleanup follows the applicable lifecycle policy.
+
+## Important Distinction
+
+    Message Delivered != Media Downloaded
+
+The recipient can receive a media message without downloading the complete file.
+
+---
+
+# 45. Common System Design Mistakes
+
+## Mistake 1: Treating WhatsApp as HTTP Plus Database
+
+Messaging also requires:
+
+- Persistent connectivity.
+- Connection recovery.
+- Receipt tracking.
+- Presence inference.
+- Offline state.
+- Retry.
+- Encryption.
+
+## Mistake 2: Assuming Online Means Delivered
+
+A connected device may still fail to receive or process a message.
+
+Actual delivery acknowledgements are required.
+
+## Mistake 3: Generating a New Message ID for Every Retry
+
+This can create duplicate logical messages.
+
+## Mistake 4: Keeping Pending Messages Only in Memory
+
+Server failures could destroy undelivered messages.
+
+## Mistake 5: Retrying Continuously
+
+Aggressive retries waste resources and can amplify infrastructure outages.
+
+## Mistake 6: Using Global Ordering
+
+Global ordering across every conversation is unnecessary.
+
+Define ordering only where product semantics require it.
+
+## Mistake 7: Treating Every Event as Durable
+
+Typing indicators do not need the same reliability as actual chat messages.
+
+## Mistake 8: Encrypting Only the Network Connection
+
+HTTPS does not by itself provide end-to-end content confidentiality from the service.
+
+## Mistake 9: Compressing Plaintext Media on the Server
+
+This conflicts with the service-blind end-to-end encryption model.
+
+## Mistake 10: Blocking Chat on Media Uploads
+
+Text messaging and bulk media transfer should be isolated.
+
+## Mistake 11: Waiting for Every Group Member
+
+Sender acceptance should not depend on every recipient being online.
+
+## Mistake 12: Immediately Downloading All Offline Media
+
+This can exhaust mobile bandwidth, battery, and storage.
+
+## Mistake 13: Treating Account and Device State as Identical
+
+Each linked device can have different connectivity and encryption state.
+
+## Mistake 14: Assuming Encryption Eliminates Metadata Exposure
+
+Servers can still require routing and operational metadata.
+
+## Mistake 15: Designing Custom Cryptographic Algorithms
+
+Use established cryptographic protocols and reviewed implementations.
+
+---
+
+# 46. Interview Questions and Answers
+
+## Q1. Why does WhatsApp need persistent connections?
+
+Persistent connections allow the service to deliver messages and other real-time events without waiting for repeated client polling.
+
+They reduce latency and repeated connection overhead.
+
+## Q2. Why use a compact binary messaging protocol?
+
+It reduces serialization overhead, bandwidth usage, and parsing costs while allowing application-specific reliability and encryption semantics.
+
+These savings become significant at billions of messages per day.
+
+## Q3. What happens when a user switches from Wi-Fi to cellular?
+
+The physical network connection may break.
+
+The client establishes a new connection and resumes its logical messaging session using authenticated session information and delivery state.
+
+## Q4. How are messages delivered when the recipient is offline?
+
+The service retains encrypted pending messages using store-and-forward delivery.
+
+When the recipient reconnects, the pending messages are retrieved, deduplicated, ordered appropriately, and delivered.
+
+## Q5. Why is every message assigned a unique ID?
+
+A stable message ID helps identify the same logical message across:
+
+- Retries.
+- Duplicate deliveries.
+- Acknowledgements.
+- Offline storage.
+- Connection recovery.
+
+## Q6. How does the system prevent duplicate messages?
+
+The receiving device remembers processed message identities.
+
+If the same logical message arrives again, it can acknowledge the duplicate without displaying an additional copy.
+
+## Q7. Why use exponential backoff?
+
+Exponential backoff reduces unnecessary retries during prolonged failures and protects infrastructure, bandwidth, and battery.
+
+Adding jitter also reduces synchronized retry storms.
+
+## Q8. How is message ordering maintained?
+
+The protocol uses appropriate sequence information or other ordering metadata.
+
+The receiving client reconstructs conversation order and applies a defined policy for missing messages.
+
+## Q9. What is the difference between sent and delivered?
+
+Sent means the message has entered the sending path.
+
+Server acceptance means the service has accepted delivery responsibility.
+
+Delivered means the destination device has acknowledged receipt according to the application protocol.
+
+## Q10. How are group messages scaled?
+
+The system acknowledges durable sender acceptance and performs recipient fan-out asynchronously.
+
+Online and offline recipients are handled independently.
+
+## Q11. What is end-to-end encryption?
+
+It is an encryption model in which protected content is encrypted and decrypted by authorized endpoints rather than intermediate messaging servers.
+
+## Q12. How can a user send an encrypted message to an offline recipient?
+
+A mechanism such as X3DH allows the sender to establish initial shared cryptographic state using public key material previously published by the recipient.
+
+The recipient can process the first encrypted message later.
+
+## Q13. What does the Double Ratchet do?
+
+It evolves cryptographic session state and derives new message keys during communication.
+
+This supports forward secrecy and other secure-messaging properties.
+
+## Q14. What is forward secrecy?
+
+It is a property intended to protect past encrypted communications from exposure when certain current cryptographic secrets are compromised.
+
+## Q15. Why are Sender Keys useful?
+
+They reduce the need to encrypt the full group-message payload separately for every member.
+
+Required sender key material is distributed through protected recipient-specific paths.
+
+## Q16. What happens when someone leaves a group?
+
+Membership and future routing authorization are updated.
+
+Affected future encryption key state is rotated so departed members cannot use obsolete state to decrypt future group messages.
+
+## Q17. What are safety numbers?
+
+They help contacts verify that their encryption identities agree and detect unexpected identity-key substitution.
+
+## Q18. Why is media compression performed on the client?
+
+The server does not need access to plaintext media in the E2EE model.
+
+Therefore, content-aware compression must occur before encryption.
+
+## Q19. Why separate media uploads from message delivery?
+
+Large file uploads can be slow or fail.
+
+Separating bulk transfers keeps normal conversations responsive and isolates failures.
+
+## Q20. How does the system handle thousands of pending messages?
+
+Use paced backlog recovery.
+
+Prioritize recent conversation state and text messages, progressively backfill older history, and defer full media downloads.
+
+## Q21. Why are push notifications not enough for reliable messaging?
+
+Push delivery can be delayed or fail.
+
+The authoritative delivery path must retain pending messages and recover them through normal acknowledgement-based messaging.
+
+## Q22. Can Kafka replace the offline-message database?
+
+Not automatically.
+
+Kafka is useful for backend event processing, but recipient-specific pending-message retrieval, retention, device acknowledgement, and lifecycle requirements still need an appropriate design.
+
+## Q23. Why can encrypted-media deduplication be difficult?
+
+Different encryption keys or randomness may produce different ciphertext for identical plaintext files.
+
+The service cannot simply compare the underlying protected media content.
+
+## Q24. How does multi-device synchronization affect messaging?
+
+One account can have several delivery destinations.
+
+The system must maintain device-specific delivery state while synchronizing account-level conversation and read state.
+
+## Q25. Does end-to-end encryption mean the server knows nothing?
+
+No.
+
+The server may still need routing information, device identities, delivery timing, message sizes, and other operational metadata.
+
+---
+
+# 47. Practical Design Exercises
+
+## Exercise 1: Network Transition Storm
+
+Scenario:
+
+Millions of devices reconnect after a regional network outage.
+
+Design considerations:
+
+- Reconnect backoff with jitter.
+- Load-balanced connection servers.
+- Session resumption.
+- Reconnect admission control.
+- Durable pending-message state.
+- Stable message IDs.
+- Deduplication.
+- Controlled backlog recovery.
+
+Expected result:
+
+Clients recover without overwhelming the connection infrastructure or duplicating previously delivered messages.
+
+## Exercise 2: Offline User With 5,000 Messages
+
+Scenario:
+
+A user returns after three weeks with thousands of pending messages and attachments.
+
+Design considerations:
+
+- Recipient-partitioned pending storage.
+- Recent-first recovery.
+- Chunked historical backfill.
+- Memory and battery controls.
+- Encrypted previews.
+- Deferred full media downloads.
+- Delivery progress tracking.
+
+Expected result:
+
+The user can quickly access recent conversations without downloading the entire backlog immediately.
+
+## Exercise 3: Lost Message Acknowledgement
+
+Scenario:
+
+Bob successfully receives Alice's message, but the delivery acknowledgement is lost.
+
+Design considerations:
+
+- Stable logical message identity.
+- Retry with the same ID.
+- Recipient deduplication.
+- Idempotent acknowledgement processing.
+- Monotonic receipt updates.
+
+Expected result:
+
+Bob sees one message, and Alice's receipt state eventually becomes correct.
+
+## Exercise 4: Group Member Leaves During Media Sharing
+
+Scenario:
+
+A member leaves a group while an encrypted video upload is in progress.
+
+Design considerations:
+
+- Authoritative membership update.
+- Future key distribution.
+- Existing ciphertext.
+- Previously distributed decryption material.
+- Media availability state.
+- Explicit lifecycle policy.
+
+Expected result:
+
+Future communication is protected from the removed member without assuming that already received content can be remotely erased.
+
+## Exercise 5: Large Video Transfer Failure
+
+Scenario:
+
+A 50 MB video upload fails after 30 MB has been uploaded.
+
+Design considerations:
+
+- Resumable media transfer.
+- Independent chat-message path.
+- Verified uploaded portions.
+- Media availability state.
+- Retry policy.
+- Encrypted storage cleanup.
+
+Expected result:
+
+The video transfer can recover independently while text messaging remains operational.
+
+---
+
+# 48. Quick Revision Sheet
+
+## Real-Time Messaging
+
+- Persistent connections enable server-to-device delivery.
+- Connection servers maintain active client sessions.
+- Session resumption handles network transitions.
+- Compact message protocols reduce mobile overhead.
+
+## Reliable Delivery
+
+- Stable message IDs identify logical messages.
+- Store-and-forward supports offline recipients.
+- Acknowledgements distinguish delivery stages.
+- Sequence information supports ordering.
+- Exponential backoff controls retry traffic.
+- Deduplication prevents repeated presentation.
+- Presence is an estimate, not delivery proof.
+- Push notifications support background signaling.
+
+## Group Messaging
+
+- One logical message creates multiple recipient delivery paths.
+- Fan-out should be asynchronous.
+- Recipient outcomes are tracked independently.
+- Group receipt information can be aggregated.
+- Membership changes require security-related updates.
+
+## Multi-Device
+
+- A user account may have multiple endpoints.
+- Delivery state is device-specific.
+- Conversation and read state must synchronize.
+- Each authorized device participates in the encryption model.
+
+## End-to-End Encryption
+
+- Servers route ciphertext rather than plaintext.
+- X3DH supports asynchronous initial key establishment.
+- Double Ratchet evolves cryptographic state.
+- Forward secrecy protects previous encrypted communication under defined compromise conditions.
+- Sender Keys improve group-encryption efficiency.
+- Safety numbers help verify encryption identities.
+- Endpoint recovery and encrypted backups require explicit key-management policies.
+
+## Media Sharing
+
+- Compress before encryption.
+- Upload encrypted media separately.
+- Store encrypted objects in distributed storage.
+- Send lightweight chat metadata.
+- Generate encrypted previews on the client.
+- Download full media according to user and network policy.
+- Use progressive verified decryption for suitable streaming formats.
+- Separate message receipts from file-transfer status.
+
+## Scalability
+
+- Horizontal scaling.
+- Recipient-based partitioning.
+- Durable replication.
+- Asynchronous processing.
+- Geographic distribution.
+- Backpressure.
+- Controlled retries.
+- Paced backlog recovery.
+
+---
+
+# 49. Important Terms at a Glance
+
+| Term | Meaning |
+|---|---|
+| Persistent Connection | Long-lived communication channel |
+| Session Resumption | Recovery of a logical session after disconnection |
+| Message ID | Stable identifier for a logical message |
+| Sequence Number | Metadata used to reconstruct an intended order |
+| Store-and-Forward | Retain messages until destinations become reachable |
+| Acknowledgement | Confirmation of protocol progress |
+| Receipt | User-visible delivery or read-state information |
+| Exponential Backoff | Increasing retry delays after failures |
+| Jitter | Random variation added to retry delays |
+| Deduplication | Suppression of duplicate logical messages |
+| Idempotency | Repeated operation without additional unwanted effects |
+| Heartbeat | Lightweight connectivity signal |
+| Presence | Estimated user activity or availability |
+| Fan-out | Distribution of one event to multiple recipients |
+| E2EE | End-to-End Encryption |
+| X3DH | Initial shared-secret establishment mechanism |
+| Double Ratchet | Continuing cryptographic key evolution |
+| Forward Secrecy | Protection of previous encrypted communication |
+| Sender Keys | Efficient group-encryption approach |
+| Safety Numbers | Encryption-identity verification information |
+| Ciphertext | Encrypted representation of content |
+| Object Storage | Storage designed for binary objects |
+| Encrypted Preview | Small protected media representation |
+| Streaming Decryption | Progressive verification and decryption |
+| Backpressure | Regulation of work during downstream overload |
+| Backlog Recovery | Controlled processing of accumulated pending messages |
+
+---
+
+# 50. Final Architecture Summary
+
+WhatsApp-style messaging is not simply a chat application connected to a database.
+
+It is a distributed, stateful, real-time communication system that combines:
+
+1. Persistent connection infrastructure.
+2. Compact messaging protocols.
+3. Logical session recovery.
+4. Recipient-specific message routing.
+5. Durable offline delivery.
+6. Message acknowledgements.
+7. Conversation ordering.
+8. Exponential-backoff retries.
+9. Message deduplication.
+10. Presence estimation.
+11. Push-notification integration.
+12. Asynchronous group fan-out.
+13. Multi-device synchronization.
+14. Endpoint-controlled encryption.
+15. Secure cryptographic key evolution.
+16. Independent encrypted media transfers.
+17. Distributed object storage.
+18. Progressive offline recovery.
+19. Fault isolation.
+20. Privacy-preserving observability.
+
+## Final Mental Model
+
+    CONNECTION
+        |
+        v
+    MESSAGE IDENTITY
+        |
+        v
+    ENCRYPTION
+        |
+        v
+    ROUTING
+        |
+        +-------------------+
+        |                   |
+        v                   v
+    LIVE DELIVERY      OFFLINE STORAGE
+        |                   |
+        +---------+---------+
+                  |
+                  v
+           RECIPIENT DEVICE
+                  |
+                  v
+           DEDUPLICATION
+                  |
+                  v
+        ORDERING AND DECRYPTION
+                  |
+                  v
+           MESSAGE RECEIPTS
+                  |
+                  v
+        DEVICE SYNCHRONIZATION
+
+Separate media path:
+
+    PREPARE
+       |
+       v
+    COMPRESS
+       |
+       v
+    ENCRYPT
+       |
+       v
+    UPLOAD
+       |
+       v
+    ENCRYPTED STORAGE
+       |
+       v
+    DOWNLOAD
+       |
+       v
+    VERIFY AND DECRYPT
+
+---
+
+# Conclusion
+
+The most difficult challenge in designing WhatsApp is not merely transmitting a message from one user to another.
+
+The real challenge is preserving a consistent, reliable, responsive, and private conversation while:
+
+- Devices repeatedly connect and disconnect.
+- Networks become unreliable.
+- Recipients remain offline for weeks.
+- Messages arrive out of order.
+- Acknowledgements are lost.
+- Groups generate massive fan-out.
+- Users access conversations from multiple devices.
+- Large encrypted media files are transferred.
+- Cryptographic state continuously evolves.
+
+Every architectural decision is connected.
+
+Message identity affects retry.
+
+Retry affects deduplication.
+
+Ordering affects encryption-state processing.
+
+Encryption affects media preparation.
+
+Group membership affects key distribution.
+
+Mobile network conditions affect connection management.
+
+Media size affects delivery policy.
+
+Offline duration affects storage and recovery.
+
+A well-designed messaging system makes these mechanisms work together to achieve three fundamental goals:
+
+    RELIABILITY + RESPONSIVENESS + PRIVACY
+
+That is the central system-design lesson of WhatsApp.
