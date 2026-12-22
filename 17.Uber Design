@@ -1,0 +1,842 @@
+# Section 17: Design Uber / Ride-Sharing System
+## Detailed GitHub Revision Notes | Location, Tracking, Matching, Pricing, and Trip Storage
+
+A rider taps **Request ride**, but the system cannot simply find the closest dot on a map. That driver may have gone offline, may be blocked by a one-way road, or may already be receiving another offer. This section explains how a ride-sharing platform turns imperfect location observations into timely decisions, then records what happened so it can operate, investigate, and improve the marketplace.
+
+> **Source and scope:** These notes follow all 154 topics in the supplied Section 17 handout, in order. Uber references and scale figures are course examples, not claims about current production internals. Worked examples illustrate architecture decisions; exact freshness thresholds, partition sizes, pricing rules, retention periods, and recovery targets depend on the product and market.
+
+---
+
+## 1. Section Purpose: Design a Ride-Sharing Platform at Massive Scale
+
+Ride sharing is a real-time coordination problem. Vehicles move continuously, cellular connections fail, riders appear in bursts, and operations vary by city. The goal is to find and complete rides reliably, not merely return the geographically closest driver. The architecture combines five technical systems: **Location Service, Driver Tracking, Matching, Dynamic Pricing, and Trip Storage**.
+
+## 2. Section Overview: The Five Systems That Must Cooperate
+
+| System | Question it answers | Main output |
+| --- | --- | --- |
+| Driver Tracking | What positions and trip observations did mobile devices report? | Validated location stream |
+| Location Service | Which available drivers are near this pickup? | Small candidate set from current locations |
+| Matching | Which candidate is a good, feasible choice now? | Driver offer, assignment, or retry decision |
+| Dynamic Pricing | What price or incentive context is appropriate for this market? | Policy-compliant, versioned fare context |
+| Trip Storage | What is the current trip state, and what happened over its lifetime? | Durable trip record, events, and historical data |
+
+**Data flow:** Driver phone → tracking ingestion → spatial index → candidate search and matching → trip progression → operational records and analytics. Pricing interacts with matching and the trip lifecycle; it is not necessarily a strictly sequential call after matching in every product.
+
+## 3. Assignment Framing: Why Ride Sharing Is Hard
+
+The subsystems influence one another. Frequent GPS updates can improve candidate freshness but drain phones and increase ingest load. Sending the fastest driver to one rider can leave a neighboring zone with no coverage. Increasing price can reduce demand or attract supply, but can also damage trust. Design for the **whole marketplace**, not a single service metric.
+
+## 4. Functional Requirements
+
+Accept a ride request with pickup details and relevant preferences. Track available drivers, find nearby candidates, estimate pickup ETA, offer a ride, and handle acceptance or rejection. Support fare quotes and market-specific pricing. Track pickup and active trips, record completion, payment, ratings, and safety or compliance information. Preserve appropriate local progress during mobile disconnections and reconcile afterward.
+
+## 5. Non-Functional Requirements
+
+- **Low latency:** Candidate discovery and matching must be fast enough for an on-demand experience.
+- **High write throughput:** Driver positions stream in continuously, separately from core trip writes.
+- **Availability:** Handle mobile outages, regional bursts, slow dependencies, and delayed consumers.
+- **Correctness and freshness:** Protect trip and assignment invariants; do not present stale observations as live facts.
+- **Privacy, sovereignty, and cost:** Limit access to sensitive movement data, place it in allowed regions, and manage battery, bandwidth, API, and storage costs.
+
+## 6. Scale Assumptions Used in the Course
+
+| Course assumption | Architecture implication |
+| --- | --- |
+| More than **15 million trips/day**; roughly **175 rides/s** as an average-scale approximation | Daily completed trip volume gives a baseline, not the true count of requests, retries, cancellations, or local peaks |
+| **Thousands of requests/minute** can concentrate in a busy city or event area | Plan by region and burst, not just global throughput |
+| Drivers may travel around **30–60 mph** | A recent-looking coordinate can become operationally stale quickly |
+| Candidate lookup targets **under roughly 100 ms** | Spatial lookup must leave time for ETA, ranking, quoting, and rider/driver communication |
+| More than **1 million active drivers**; one update per **10 seconds** in the model | Order of **100,000 location updates/s** at peak |
+| **Hundreds of writes** across a trip; peak core trip-data load **above 100,000 database operations/s** | Size trip storage separately from the continuous location stream |
+
+## 7. Why Geographic Averages Are Dangerous
+
+A global average spreads demand mathematically across markets that do not share it operationally. A stadium exit, rush hour, bad weather, or airport arrival wave can overload one geographic partition while others are idle. Measure peak traffic, driver density, and reconnect bursts **per city and zone**. Global balance does not guarantee a shard can absorb a local spike.
+
+## 8. Architect Mental Model: A Moving Marketplace
+
+Think in three loops:
+
+1. **Location loop:** Collect, validate, and refresh the current picture of drivers.
+2. **Decision loop:** Use that picture to match riders, estimate pickup, and set price or incentive context.
+3. **Learning loop:** Store outcomes, measure prediction errors and cancellations, and improve future decisions.
+
+A good answer produced quickly from sufficiently fresh inputs often beats a mathematically better answer computed after the marketplace moves.
+
+## 9. High-Level Ride-Sharing Architecture
+
+Driver updates enter a tracking and streaming path that feeds a spatial index and separate history or safety consumers. A rider request gets a bounded candidate set, evaluates route-aware ETA and marketplace constraints, and uses the applicable pricing context. After assignment, higher-frequency tracking supports pickup, safety, and trip progress. Durable lifecycle records and events support payments, support, analytics, and compliance.
+
+**Key separation:** A fast, mutable position view is not the same store or workload as durable trip history.
+
+## 10. End-to-End Ride Lifecycle
+
+1. Driver comes online and publishes location and availability.
+2. Tracking validates the update and refreshes eligible current state.
+3. Rider requests a trip from a pickup point.
+4. Location Service retrieves nearby candidates.
+5. Matching ranks them using pickup ETA and marketplace rules.
+6. Pricing supplies the applicable quote or surge context.
+7. A driver accepts and the trip advances through pickup into the active ride.
+8. Tracking uses a higher-frequency mode where trip progress and safety need it.
+9. Completion adds final route, destination, payment, rating, and relevant audit information as those become available.
+10. Events and history feed analytics, pricing, forecasting, and fraud detection.
+
+## 11. Geographic Distribution Changes Design Decisions
+
+Dense cities and sparse areas need different search behavior. GPS and cellular conditions vary by location. Global coordinate handling, localized product rules, and region-specific data placement are part of the design. Use geographic partitions and configurable policies so expanding into a city or country does not require a separate product codebase.
+
+## 12. Safety and Fraud Prevention Are Core Requirements
+
+The system may need to support driver identity verification, trip monitoring, unusual movement detection, emergency response, and later reconstruction. That depends on trustworthy timestamps, low-latency signals, durable records where required, and restricted access to sensitive history. An unusual position is a signal to investigate, not proof of an incident or fraud.
+
+## 13. Payments and Local Market Rules
+
+Markets vary in payment methods, currency, taxes, and regulatory requirements. Dynamic pricing adds quote and policy context that payment flows need to understand. Keep these rules configurable and outside the core spatial search and matching logic. The matching service should not need to implement local tax or payment rules.
+
+## 14. Mobile-Network Unreliability Is Normal
+
+Tunnels, garages, and poor cellular coverage are expected. A phone may continue navigation or preserve supported trip progress offline while the server sees older state. Buffer observations locally, then reconcile on reconnect. Specify which facts the device can record, which transitions the server must validate, and how older observations are handled.
+
+## 15. Consistency Requirements Differ by Operation
+
+- A proposed assignment should not result in two incompatible rides being confirmed for the same driver.
+- Safety-critical signals need timely, reliable handling, while historical reports can usually lag.
+- A stored driver coordinate is already a past observation. Aim for **bounded freshness**, not perfect knowledge of physical location.
+- A ride status can be authoritative even while a separate dashboard or route projection has not caught up.
+
+## 16. Regulatory Variability Requires Policy
+
+Some markets may require driver checks, vehicle inspections, trip-data exports, surge limits, local retention, or cross-border transfer restrictions. Apply the relevant policies at the appropriate boundary: onboarding, quote publication, trip reporting, or storage routing. Rules vary by market; do not assume one global regulation or retention schedule.
+
+## 17. Architecture Must Evolve With the Product
+
+Simple proximity matching can grow into ETA-based optimization as the platform expands. Shared rides add grouping and route sequencing. Delivery or freight can introduce different eligibility, capacity, and scheduling requirements. Preserve clear service boundaries and extensible decision models rather than embedding one original ride workflow everywhere.
+
+## 18. Key Concepts at a Glance
+
+- **Spatial indexing narrows the search. Tracking keeps its inputs current.**
+- **Distance retrieves candidates; ETA improves ranking.**
+- **Matching affects future supply, not just the current rider.**
+- **Pricing is a feedback loop, not just a multiplier formula.**
+- **Trip data serves current operations, history, safety, compliance, and learning.**
+- **Battery, mobile connectivity, privacy, and sovereignty shape architecture from the start.**
+
+## 19. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Spatial index | Structure that groups locations so nearby candidates can be found without scanning every point |
+| Quadtree | Spatial tree that recursively divides a region into four parts |
+| Geohash | String encoding of coordinates whose prefixes identify hierarchical areas |
+| S2 cell | Hierarchical cell in a spherical representation of Earth |
+| Pickup ETA | Estimated practical travel time from driver to rider |
+| Adaptive tracking | Varying sampling and update behavior according to trip state, movement, demand, or connectivity |
+| Surge multiplier | Dynamic fare adjustment intended to help rebalance supply and demand |
+| Data sovereignty | Geographic or legal constraints on where data can be stored, replicated, or processed |
+| Tiered storage | Keeping frequently accessed data on faster systems and moving older or less used data to cheaper tiers |
+
+## 20. Design-Review Questions Before Choosing Components
+
+How fresh must the input be? What does the busiest local peak look like? Can the mobile client be offline? How do late or out-of-order observations behave? Which business rules require immediate enforcement? How are new markets and policies added? What does each design cost in battery, radio traffic, writes, storage, and mapping calls? What data may be retained or exported?
+
+---
+
+## 21. Location Service: The Spatial Search Problem
+
+Given a pickup coordinate, find a small set of **available nearby drivers** while those drivers keep moving. The spatial index is a search accelerator: it excludes most of the world before matching computes more expensive route-aware rankings.
+
+## 22. Why a Naive Full Scan Fails
+
+A full scan repeats distance checks against every active driver for every rider request. Its work grows with both the active population and request rate. Most calculations are wasted on drivers nowhere near the pickup. Indexing reduces the examined population without making driver updates prohibitively expensive.
+
+## 23. Why Ordinary Database Spatial Queries Can Still Struggle
+
+Support for a spatial query is not proof that the store can handle rapid location churn and low-latency reads together. Index updates, concurrency, hot cells, and query fan-out can dominate at ride-sharing scale. Benchmark **simultaneous writes and searches under a local peak**, not only a nearest-neighbor query against static data.
+
+## 24. Location-Query Latency Target
+
+The course uses roughly **under 100 ms** for candidate lookup. This is a component budget, not the time to complete matching or receive a driver acceptance. Watch slow queries in dense cells and in searches that expand into neighboring regions. A fast average can hide a poor rider experience during bursts.
+
+## 25. What a Good Spatial Index Provides
+
+Prune distant regions quickly, handle frequent position updates, tune precision, and cope with uneven driver density. Check boundary behavior, global coordinate correctness, and whether partitions can be distributed or scaled independently. The right index serves the **combined read/write workload**, not only the most elegant geometry.
+
+## 26. Quadtree Mental Model
+
+Start with a geographic region. Split it into four children when it contains too many points for the current workload. Repeat in dense children. A search can descend into promising regions and prune branches whose bounds cannot contain acceptable candidates.
+
+## 27. Quadtree Subdivision Adapts to Density
+
+A crowded downtown block may sit in several levels of small cells. A sparse suburban area may remain one larger leaf. This naturally allocates precision where there are more points. Under rapid movement, also account for the cost of drivers crossing leaves and the tree adapting as density changes.
+
+## 28. Quadtree Nearby-Driver Search Flow
+
+1. Find the region containing the pickup.
+2. Inspect that leaf and nearby branches whose bounds intersect the search or could contain a better candidate.
+3. Prune branches outside the useful area.
+4. Collect a bounded set of drivers.
+5. Filter eligibility and pass the remaining candidates to ETA and matching.
+
+Do not assume every nearby driver is inside the pickup leaf.
+
+## 29. Quadtree Strengths
+
+The hierarchy is intuitive, adapts to dense and sparse areas, and prunes large irrelevant regions. It is a useful regional option when the map projection is suitable and the update workload is manageable.
+
+## 30. Quadtree Limitation: A Flat Map Is Not Earth
+
+A basic flat-coordinate quadtree does not automatically handle world-scale issues such as high-latitude distortion or adjacency across the international dateline. A city can often work in a suitable local projection; a global platform must explicitly handle those edge cases or choose a spherical model.
+
+## 31. Geohash Mental Model
+
+Encode latitude and longitude as a string. A prefix represents a geographic area, letting standard key, prefix, or index operations narrow the search. After retrieving likely candidates, use geographic or ETA logic to check actual closeness.
+
+## 32. Geohash Prefix Locality
+
+More shared leading characters generally mean the points belong to a smaller common cell. The reverse is not guaranteed: two close points on opposite sides of a boundary may share fewer characters than expected. Use prefixes to group candidates, not as a substitute for geographic distance.
+
+## 33. Geohash Precision Is a Tuning Knob
+
+Shorter hashes give bigger cells and more candidates per lookup. Longer hashes give finer cells and can require searching more cells to cover the same radius. Choose precision based on regional density, search area, candidate limits, and total lookup cost.
+
+## 34. The Geohash Boundary Problem
+
+A rider and driver can stand across the same street but belong to adjacent cells. Searching only the rider's prefix misses the driver. This is a **candidate recall problem**: the correct driver never reaches the ranking stage.
+
+## 35. Searching Adjacent Geohashes
+
+Search all relevant cells that intersect the intended radius, then filter and deduplicate candidates as needed. In a small search that may mean the pickup cell and neighboring cells; a larger radius can require wider coverage. Include this fan-out in the latency and cost budget.
+
+## 36. Redis as a Geospatial Implementation Option
+
+The course uses Redis to illustrate low-latency geospatial operations over rapidly changing current positions. It can support nearby candidate lookup without requiring historical route scans. Independently define driver eligibility, freshness, partition handling, and recovery. A geospatial lookup alone cannot tell whether a driver is reachable or available.
+
+## 37. S2 Geometry Mental Model
+
+S2 represents locations with hierarchical cells on a sphere rather than treating Earth as a flat grid. Each point can be represented at a level suitable for a given precision. It is attractive when global geometry matters more than the simplicity of a city-only solution.
+
+## 38. S2 Hierarchical Cells and Global Consistency
+
+Use coarse cells for routing, aggregation, or broad partitioning and finer cells for local candidate retrieval. Both use the same hierarchy. This helps handle global geography more consistently, but it does not remove density differences or the need to cover all cells intersecting a search area.
+
+## 39. S2 Cell Identifiers
+
+The course describes compact **64-bit cell identifiers** representing both geographic position and hierarchical level. These IDs can help organize ranges, partitions, and lookups. An ID is a useful geographic key; it does not directly represent pickup ETA or guarantee that a single key retrieves all nearby drivers.
+
+## 40. Why the Course Presents S2 as a Global-Scale Choice
+
+The handout uses Uber's move toward S2-based indexing as an illustration of choosing spherical geometry and hierarchy for worldwide needs. The general lesson is to match the spatial model to geographic scope and partitioning requirements, not to assume every ride-sharing system needs S2.
+
+## 41. Quadtree vs Geohash vs S2
+
+| Index | Strong fit | Watch for |
+| --- | --- | --- |
+| Quadtree | Intuitive, adaptive regional search | Moving points, rebalancing, flat-map limits |
+| Geohash | Standard key or prefix indexing | Neighbor expansion and precision trade-offs |
+| S2 | Global spherical representation with multiple levels | Cell-covering logic, implementation complexity, and hot cells |
+
+Choose the simplest index that meets geographic and latency needs. All three still need good tracking and stale-driver handling.
+
+## 42. Update Frequency Is Part of Spatial Design
+
+Frequent updates can improve position freshness but increase mobile networking, writes, and index churn. Sparse updates reduce cost but may send matching toward drivers who have moved. Set update behavior by trip state, motion, and local demand instead of treating every driver and use case identically.
+
+## 43. Battery Life vs Location Accuracy
+
+High-precision GPS and frequent network use compete with navigation over an **8–12 hour** driver shift. A dead phone takes a driver out of the marketplace. Use higher-cost tracking where the decision or safety benefit justifies it. **Sampling frequency, GPS accuracy, and upload frequency are separate knobs.**
+
+## 44. Caching Rapidly Changing Positions
+
+Caching can reduce repeated reads, but a cached coordinate needs observation time and a freshness policy. A value suitable for historical analysis can be too old for a live offer. If several cache levels exist, do not let a newly fetched copy of an old observation look fresh just because it was recently cached.
+
+## 45. Stale Positions and Ghost Drivers
+
+An offline device can remain visible at its last location. If matching interprets that position as live availability, it can offer rides to a **ghost driver**. Check observation age, reachability, and availability state, not just spatial proximity. Treat last-known location and current match eligibility as different concepts.
+
+## 46. Network Partitions and Batched Reconnection Updates
+
+A device may upload many historical points after reconnecting. Keep valid older observations for permitted route reconstruction, but only the **newest valid and eligible observation** should advance current position. Compare capture time or supported ordering metadata so an old point arriving late does not move a driver backward in time.
+
+## 47. Location Service Failure Scenarios
+
+| Failure | Consequence | Design response |
+| --- | --- | --- |
+| Index unavailable | No candidate set | Controlled fallback or temporary inability to match |
+| Index stale | Fast queries return poor results | Measure observation age and exclude stale candidates |
+| Missing neighbor search | Boundary drivers disappear | Cover intersecting cells; verify with edge cases |
+| Hot geographic partition | One area slows while others are healthy | Detect local saturation and distribute or scale load |
+| Late or bad observation | Driver moves backward or appears somewhere impossible | Validate points and enforce ordering before updating current state |
+
+## 48. Location-Index Selection Worksheet
+
+Pick a geographic scope, estimate driver density and peak queries by region, and define the expected radius, candidate count, and latency budget. Then answer: which cells must a query cover, how often do driver records move, how will hot cells be managed, and what makes a position too old for matching?
+
+## 49. Location Service Quick Revision
+
+**Indexing changes “scan every driver” into “search a bounded nearby area.”** Quadtree adapts to local density, Geohash makes locations easy to group by prefix, and S2 handles spherical hierarchy. None solves bad GPS, offline clients, stale caches, or eligibility without help from the tracking and matching design.
+
+---
+
+## 50. Driver Tracking: Ingestion Is Different From Spatial Search
+
+Tracking receives, validates, buffers, and distributes observations. Location Service answers queries over the resulting current view. A healthy ingest endpoint can coexist with a stale spatial index if the index consumer falls behind. Scale and monitor both paths independently.
+
+## 51. Tracking-Volume Calculation
+
+The course model uses roughly **1 million drivers × one message per 10 seconds ≈ 100,000 messages/s** before rider and trip events. Couples such as “one raw point, one request, one synchronous database write” become expensive at this scale. Use partitioning, batching, buffering, and distinct downstream consumers where appropriate.
+
+## 52. Mobile-Device Constraints Are System Constraints
+
+Phones run GPS, navigation, communication, and other app functions over long shifts. Frequent tracking consumes battery, CPU, radio time, and data. Evaluate server freshness alongside whether the phone can remain useful throughout a driver's working day.
+
+## 53. Adaptive Tracking by Driver State
+
+Use higher-frequency tracking for pickup or active trips, lower frequency for ordinary waiting, and power saving when stationary in a quiet area. Adjust when motion, trip state, or demand changes. **Adaptive tracking spends resources according to the value of the next observation.**
+
+## 54. Active-Trip Update Mode
+
+Updates can arrive every few seconds in the course example. This supports fresh route progress, safety processing, and trip reconstruction. More samples do not guarantee more accurate samples. Continue validating them, especially where physical movement and reported GPS disagree.
+
+## 55. Waiting-Driver Update Mode
+
+The handout gives roughly **30–60 seconds** as an illustrative waiting-driver range, not a universal setting. It reduces battery and bandwidth use when active-trip detail is unnecessary. A driver moving quickly or waiting in a busy zone may warrant different behavior if stale positions hurt matching quality.
+
+## 56. Stationary Low-Demand Power-Saving Mode
+
+Reduce updates when motion is low and demand is quiet. Resume more frequent tracking on movement, a relevant state change, or rising local demand. Avoid letting power saving silently turn an old position into apparently live availability.
+
+## 57. Urban GPS Accuracy Problems
+
+Buildings can reflect GPS signals and place a driver blocks away from the true location. That affects pricing zones, ETA, safety signals, and trip distance. Treat raw GPS as an observation to evaluate, not an unquestionable real-world fact.
+
+## 58. Filtering Obviously Incorrect Points
+
+Compare new observations with timestamps, recent movement, and, where useful, route context. A coordinate that implies impossible travel can be rejected or flagged. Be careful with over-filtering: repeated rejection of legitimate movement freezes the driver at an old location and creates a different error.
+
+## 59. Unreliable Networks Create Bursty Traffic
+
+A tunnel or dead zone can cause many phones to buffer and then reconnect together. The server receives a correlated burst even when devices originally sampled smoothly. Plan backpressure and batch processing for local reconnection waves, not only average ingest throughput.
+
+## 60. Offline Continuation of Driver Workflow
+
+Continue product-supported local behavior such as navigation and capture of trip observations. Preserve local progress through an outage without assuming every action can be finalized offline. The device and server may temporarily disagree, so reconnection is a business-state synchronization step.
+
+## 61. State Reconciliation After Reconnection
+
+Separate location ordering from trip-state validity. An older route point might be valid history; an older state update should not revert a trip the server has already completed. Apply timestamps, identity, workflow rules, and appropriate ordering information before modifying authoritative state.
+
+## 62. Burst Upload Handling
+
+Accept buffered observations in efficient batches. Identify the newest valid point for current state, send valid historical points to history consumers as policy permits, and avoid forcing real-time systems to replay the entire backlog. Apply flow control so reconnect traffic does not crowd out fresh safety and matching signals.
+
+## 63. Batching Location Updates
+
+Bundling observations amortizes network and radio overhead. The trade-off is that a point may wait inside a batch before the server sees it. Allow more buffering for history or ordinary waiting, and use tighter latency policies when safety or live trip progress matters.
+
+## 64. Delta Encoding for Geographic Movement
+
+Instead of repeating complete coordinates every time, transmit differences from a known prior position. This can reduce bandwidth when successive points are close. A missing reference can make subsequent deltas undecodable, so define how the stream can re-establish a full position.
+
+## 65. Server-Side Ingestion Architecture
+
+Authenticate requests, accept high concurrent write volume, validate and partition updates, and buffer them in a stream. Fan out to current state, safety, and history without requiring every consumer to finish before ingest can proceed. Choose partitioning with ordering requirements and geographic hotspots in mind.
+
+## 66. Streaming Systems Decouple Ingest From Consumers
+
+A single observation can serve several purposes. Matching needs the latest reliable position; safety needs timely anomaly signals; analytics may need a longer history; billing may need ordered trip context. Streaming lets consumers scale and recover separately instead of all competing for one operational database path.
+
+## 67. Queues Protect the Tracking Path
+
+A queue or stream gives downstream consumers time to recover during temporary lag and supports backpressure. It does not provide infinite capacity. Current-position consumers may collapse superseded updates; route reconstruction or safety use cases may need more of the sequence. Make those needs explicit before dropping data.
+
+## 68. Different Consumers Need Different Latency and Accuracy
+
+| Consumer | Primary need |
+| --- | --- |
+| Matching | Fresh, eligible current position |
+| Safety | Timely route and anomaly signals |
+| Analytics | Usable historical movement patterns; often more delay-tolerant |
+| Billing and reconstruction | Reliable, ordered context and durable records |
+| Forecasting | Aggregated patterns by region and time rather than a live lookup of every driver |
+
+## 69. Privacy Controls for Continuous Tracking
+
+Define collection, consent, retention, placement, and access policies per data class and applicable market. Give consumers only the fields and precision they need. A forecasting pipeline often needs aggregated counts rather than raw identifiable routes. Keep operational access separate from historical analytical access.
+
+## 70. Real-Time Anomaly Detection
+
+Safety or fraud consumers can examine sudden stops, implausible movement, or unusual trip patterns alongside the tracking flow. These signals can indicate GPS error, spoofing, account misuse, or a safety issue; they require context and appropriate follow-up. Nightly analytics is not the right path for time-sensitive safety signals.
+
+## 71. Location Retention and Tiering
+
+Keep recent detailed history fast enough for legitimate operations and investigations. Move older data to cheaper storage, compress it, or retain permitted aggregates when raw detail is no longer needed. Retention follows business, safety, privacy, and regulatory requirements rather than an indefinite default.
+
+## 72. Third-Party Mapping API Cost and Rate Limits
+
+Reverse geocoding, ETA, and traffic lookup can create expensive fan-out across drivers and candidate pairs. Use caching and bulk operations where suitable. Reduce candidate count before costly requests and define acceptable degraded behavior when a map dependency is slow or unavailable.
+
+## 73. Complete Driver-Tracking Pipeline
+
+1. Sample according to mobile tracking policy.
+2. Filter or package observations and batch or compress when appropriate.
+3. Authenticate and ingest at high throughput.
+4. Validate coordinates, timestamps, and plausibility.
+5. Partition and buffer the event flow.
+6. Update the current-state index from eligible observations.
+7. Feed safety, historical, and other approved consumers.
+8. On reconnect, separate current state from buffered history and reconcile trip context.
+
+## 74. Driver-Tracking Failure and Recovery
+
+- **Disconnect:** Preserve local progress and mark server location increasingly stale.
+- **Reconnect burst:** Batch, apply backpressure, and enforce ordering.
+- **GPS spike:** Reject or quarantine implausible current-state updates.
+- **Analytics lag:** Buffer within capacity and allow the consumer to catch up.
+- **Index lag:** Alert because candidates become less reliable even if ingestion succeeds.
+- **Mapping dependency failure:** Use cached or coarser estimates only where the decision tolerates it.
+
+## 75. Driver-Tracking Metrics
+
+Track ingest volume by region, observation age at matching, stale or missing driver percentage, reconnect burst size, outlier rejection, battery impact by mode, and consumer lag. For external mapping dependencies, track latency, errors, request volume, and cost. Measure end-to-end freshness from **capture**, not just ingest time.
+
+---
+
+## 76. Matching: Why Nearest Is Not the Real Objective
+
+Location finds candidates; matching decides which offer is most likely to deliver a good ride. The closest driver may be slow to reach the pickup, unlikely to accept, or important to coverage elsewhere. Matching optimizes a sequence of marketplace decisions, not one distance calculation.
+
+## 77. Primary Matching Objectives
+
+Minimize pickup wait, maintain driver utilization and earnings, reduce unnecessary driving, keep useful supply geographically distributed, respect relevant driver preferences, reduce declines and cancellations, and protect fairness. Make the decision within a short latency budget. Improving one objective can hurt another, so evaluate the full outcome.
+
+## 78. Why Straight-Line Distance Can Choose the Wrong Driver
+
+Driver A is nearby across a divided road but must make a long detour. Driver B is farther on the map but already on the correct approach. The spatial index should return both; route-aware ETA can rank B first. Geographic distance is useful for retrieval, not decisive for pickup quality.
+
+## 79. ETA Is the Foundation of Intelligent Matching
+
+Riders experience travel time, not distance. Estimate pickup time for a bounded candidate set using routes, traffic, and observed pickup behavior. Poor estimates can cause cancellations, missed pickups, or unnecessary driver movement. Monitor prediction error alongside match latency.
+
+## 80. Factors That Influence Pickup ETA
+
+Current traffic, one-way streets, construction, legal turns, driver movement, historical timing patterns, difficult entrances, parking restrictions, and temporary local conditions can change actual pickup time. A routing estimate missing these conditions can be systematically wrong even when coordinates are accurate.
+
+## 81. Machine Learning Can Improve ETA
+
+Use historical outcomes to learn where routing estimates routinely underpredict or overpredict arrival time. The model can account for recurring behavior the map alone does not capture. It **adjusts the prediction**, rather than replacing the need for reliable roads, traffic, and location inputs.
+
+## 82. Hard Pickup Locations as a Matching Feature
+
+Airports, stadium exits, office complexes, and confusing entrances may add predictable delay. Historical pickup data can expose it. Feeding that context into ETA can avoid repeatedly choosing a driver who is close in distance but poorly positioned to complete the pickup.
+
+## 83. Local Optimum vs Marketplace Optimum
+
+A greedy choice can save time for one rider but leave the origin zone empty. Future riders there may then wait much longer. Consider the value of leaving enough nearby supply when comparably good candidates exist. The goal is not to sacrifice every current rider for a forecast, but to account for the downstream cost.
+
+## 84. Maintaining Healthy Driver Distribution
+
+Use supply, demand forecasts, and trip destinations to avoid repeatedly draining the same areas. A decision can consider how many useful drivers remain in the origin zone and whether demand is likely to rise there. Monitor outcomes across regions so a citywide average does not hide poor coverage.
+
+## 85. Matching and Surge Pricing Influence Each Other
+
+Pricing can draw drivers toward a shortage. Matching can move those same drivers away as offers are accepted. Share compatible zone, supply, and demand context so the systems do not respond to contradictory views of the marketplace. A pricing signal should not be assumed to instantly create available drivers.
+
+## 86. Driver Preferences and Acceptance Probability
+
+An offer that ignores strong trip, pickup, or destination preferences may be declined. Repeated failed offers add wait time even if each offered driver was geographically close. Treat predicted acceptance as a ranking signal, while respecting product rules and checking whether the model produces uneven service.
+
+## 87. Shared Rides Increase Combinatorial Complexity
+
+A shared ride is not just a driver-rider pair. The system must find compatible riders, choose pickup and drop-off order, and keep detours acceptable. Candidate grouping and route sequencing increase the search space, strengthening the case for bounded search and practical heuristics.
+
+## 88. Fairness Constraints Prevent Feedback Loops
+
+If a model learns to under-serve a low-demand area, poor service can discourage requests, which then appears to confirm low demand. Monitor pickup times, fulfillment, and cancellations across relevant segments. Add explicit fairness or coverage constraints where needed rather than assume aggregate efficiency protects every area.
+
+## 89. Real-Time Matching Needs Heuristics
+
+Exact optimization can take too long for a rapidly moving state. Bounded candidate lists, geographic pruning, approximate ranking, and controlled retries let the system act while its inputs still matter. Compare algorithms on **time to successful match**, not only the score assigned to the first candidate.
+
+## 90. Geographic Partitioning Reduces Search Space
+
+Solve most decisions within a local zone rather than compare every available driver across a city. This limits state and aligns compute with geographic demand. Matching zones are decision boundaries; they need not be identical to spatial index cells or pricing zones.
+
+## 91. Cross-Zone Matching as a Controlled Fallback
+
+Expand search to nearby zones when local supply cannot deliver an acceptable match. Consider additional pickup ETA and the effect of removing supply from the neighboring market. Like neighboring-cell search, expansion prevents boundaries from hiding usable candidates, but it must be bounded.
+
+## 92. Predicting Cancellations and Failed Matches
+
+Historical outcomes can reveal pickup points, timings, routes, or trip patterns associated with declines or cancellations. Use this information to improve the chance of a completed pairing. Validate that the model reduces wasted offers rather than reinforcing historically poor service.
+
+## 93. Dynamic Rebalancing Before Demand Arrives
+
+Forecast likely demand from history, events, and current signals. Use approved incentives or suggestions to encourage useful driver positioning ahead of a spike. Meaningful rebalancing depends on how drivers actually respond, not simply on sending them a notification.
+
+## 94. A/B Testing Matching Changes
+
+Measure wait time, fulfillment, acceptance, cancellations, driver utilization, and later supply effects. Account for regional demand changes and marketplace spillovers: changing which drivers one group gets can affect the other group. Avoid judging a change solely by faster first-offer latency.
+
+## 95. Complete Matching Decision Flow
+
+1. Receive rider pickup and request context.
+2. Query a bounded local candidate set.
+3. Exclude stale, unavailable, and otherwise ineligible drivers.
+4. Estimate pickup ETA for remaining candidates.
+5. Rank using ETA, acceptance, preferences, fairness, and future supply.
+6. Apply zone and pricing context.
+7. Send an offer and observe the outcome.
+8. Confirm the accepted assignment using authoritative state so conflicts cannot both win.
+9. On rejection, timeout, or contention, refresh relevant state and rerank.
+
+## 96. Matching Trade-Off Matrix
+
+| Trade-off | Revision rule |
+| --- | --- |
+| Closest distance vs pickup ETA | Use distance to find candidates, travel time to rank them |
+| Fastest current pickup vs future coverage | Consider the opportunity cost of draining a zone |
+| Exact optimization vs latency | Prefer a good, timely answer if inputs change before exact results arrive |
+| Driver preference vs candidate breadth | Evaluate completed matches, not just number of offers |
+| Aggregate efficiency vs fairness | Inspect regional outcomes and enforce appropriate constraints |
+
+## 97. Matching Failure Scenarios
+
+A stale index suggests an offline driver. Stale traffic gives a wrong ETA. Greedy assignments drain one zone. A retry loop keeps presenting an unattractive offer. A missing fairness constraint reinforces poor coverage. An accurate but slow ranker returns after the situation changes. The remedies differ: improve freshness, rank quality, retries, fairness, or decision latency according to the cause.
+
+---
+
+## 98. Dynamic Pricing: A Marketplace Feedback Loop
+
+A price change changes who requests a ride and how drivers respond. Those changes alter the next supply-demand calculation. Pricing must react without repeatedly overcorrecting. A surge recommendation is therefore a control decision with delayed effects, not a one-way “demand up, price up” formula.
+
+## 99. Pricing Zones Need Geographic Granularity
+
+Airports, residential neighborhoods, events, and business districts can have different demand patterns at the same moment. Zones must be local enough to capture these differences, but not so small that noise or a road crossing produces confusing swings. Select zone size for marketplace behavior, not just ease of mapping.
+
+## 100. Zone Boundaries Change Behavior
+
+If neighboring zones have materially different fares, riders may cross a boundary before requesting. That can produce new hotspots and distort demand measurements. Consider natural barriers, access points, and transport patterns. Track what users do near a boundary, not just the computed multiplier inside it.
+
+## 101. Supply Is More Than Currently Idle Drivers
+
+Include drivers likely to finish nearby trips or become available soon. If many trips are ending near an event venue, low **current** idle supply may not mean a persistent shortage. Only counting idle drivers can trigger a price increase that becomes unnecessary before the marketplace responds.
+
+## 102. Demand Signals Appear Before Confirmed Requests
+
+App opens, quote checks, and abandoned requests can indicate interest before a ride is confirmed. Events, weather, flight arrivals, and historical patterns can add context. Treat these signals as estimates, not guaranteed demand, and measure whether they improve forecasts.
+
+## 103. Price Elasticity Varies by Market and Context
+
+The same fare change need not produce the same conversion response everywhere. The handout contrasts differing trip needs and market segments to explain the variation. Avoid one universal linear response model, and evaluate proposed pricing against fairness, trust, and local policy.
+
+## 104. Surge Multiplier Optimization
+
+A multiplier should help reduce a shortage or attract supply without creating disproportionate abandonment or distrust. Evaluate price alongside wait times, completed trips, driver movement, and longer-term user behavior. The largest price increase is not necessarily the best marketplace outcome.
+
+## 105. Trend Matters as Much as Current Level
+
+Two zones can have the same demand count but different trajectories. One may be accelerating as an event ends; another may be cooling as drivers arrive. Use trend and expected supply to avoid reacting identically to a brief spike and a growing shortage.
+
+## 106. Driver Response Modeling
+
+Some drivers respond to higher earnings in a nearby zone; others prefer dependable trip volume or do not move far enough for the incentive to help. Measure actual movement and online availability. If a multiplier raises rider fares without changing supply, it may not solve the shortage.
+
+## 107. User Psychology and Pricing Transparency
+
+Abrupt increases can feel arbitrary even when they follow market inputs. Communicate the applicable quote clearly and use caps or smoother adjustments where appropriate. During emergencies, policy and trust can matter more than what an unconstrained optimizer recommends.
+
+## 108. Competitive Dynamics
+
+Riders may switch to an alternative with different pricing or waiting times. Evaluate conversion, fulfillment, and retention in that market rather than treating the platform as the only option. An internally balanced price can still be a poor product decision if riders consistently leave.
+
+## 109. Regulatory Rule Engine
+
+Keep **price recommendation** separate from **price permission**. The optimizer proposes an adjustment; a market-specific policy layer applies limits, disclosure requirements, or emergency restrictions before publication. This makes the rule enforceable even if forecasting recommends a prohibited multiplier.
+
+## 110. Short-Term Revenue vs Long-Term User Value
+
+A price can improve immediate revenue yet increase abandonment, complaints, or future churn. Measure repeat use and marketplace health alongside transaction revenue. Sustainable balance is a different goal from maximizing the fare on one ride.
+
+## 111. Pricing Consistency and Race Conditions
+
+Rider and backend components can see different zone snapshots. Use a clear price or quote version so the request can be evaluated against the intended terms, not an unrelated later calculation. Define what happens when the quote is stale or invalid rather than silently mixing versions.
+
+## 112. Price Propagation to Mobile Clients
+
+The price is useful only when it reaches requesting clients and relevant server workflows. Measure calculation-to-publication latency. Effective-time or quote-lifetime semantics can make clear whether a client may still use a displayed quote and when it needs a fresh one.
+
+## 113. Pricing Fallback
+
+If the optimizer fails, a conservative fallback such as a policy-compliant base fare can preserve availability where permitted. Alert when fallback begins and track its business effects. A fallback must obey local rules and should not hide a sustained failure.
+
+## 114. A/B Testing Pricing Has Network Effects
+
+A change for one rider group can move drivers and alter wait times for everyone nearby. Treatment and control therefore may not be independent. Choose geographic or time-based experiments where suitable, check spillover, and avoid treating raw conversion differences as clean causal proof.
+
+## 115. Complete Dynamic-Pricing Flow
+
+1. Aggregate observed supply and demand by zone.
+2. Forecast soon-available supply and leading demand.
+3. Estimate rider elasticity and driver response.
+4. Propose a candidate adjustment.
+5. Apply legal and business constraints.
+6. Publish a coherent version to services and clients.
+7. Observe conversion, driver movement, wait time, and fulfillment.
+8. Feed those outcomes into the next cycle without overreacting to noise.
+
+## 116. Dynamic-Pricing Failure Scenarios
+
+| Failure | What to inspect |
+| --- | --- |
+| Sharp boundary discontinuity | Rider movement across zones and artificial hotspots |
+| Unnecessary surge | Whether soon-finishing trips were excluded from supply |
+| Oscillation | Delayed feedback, noisy inputs, or overly aggressive adjustments |
+| Price rises without added supply | Forecasted versus actual driver response |
+| App/backend disagree | Quote version, effective time, and publication lag |
+| Invalid price or outage | Market policy enforcement, fallback, and alerting |
+
+---
+
+## 117. Trip Storage: One Ride Produces Many Data Types
+
+A trip includes request context, candidate and match decisions, route observations, payment and rating data, operations metrics, and possibly safety or audit records. These data have different owners, access patterns, sensitivity, and retention needs. Do not assume one mutable row or database serves every purpose.
+
+## 118. Trip-Data Volume at Course Scale
+
+The handout describes **more than 15 million trips/day**, hundreds of writes per lifecycle, and peak core trip load **above 100,000 database operations/s**, separate from driver-location traffic. Size durable business writes, operational reads, streaming consumers, and telemetry storage as distinct workloads.
+
+## 119. Trip Lifecycle Data Model
+
+Request creation records pickup and passenger context. Matching adds assignment and ETA. Pickup and active states accumulate progress and route data. Completion records the final trip outcome and supports later payment, ratings, or dispute activity. Model legal transitions and ordering so delayed events cannot revert a completed trip.
+
+## 120. Operational Writes vs Analytical Reads
+
+Operational traffic updates or reads a small part of one trip with predictable latency. Analytics scans long time windows or aggregates thousands or millions of trips by region. Separate access paths so broad scans do not compete with active trip updates and support lookups.
+
+## 121. Real-Time Analytics vs Batch Analytics
+
+Pricing needs fresh supply-demand signals; matching needs current coverage; operations needs timely wait-time and completion signals. Long-range forecasting, reporting, and training can often read historical datasets on a slower path. The question is not “stream or batch everywhere?” but **“how quickly must this result change a decision?”**
+
+## 122. Stream Processing for Actionable Trip Events
+
+The course names Apache Kafka and similar systems for distributing trip changes to dashboards, fraud processing, and aggregated marketplace metrics. Streaming lets consumers react independently. It does not make an analytical or pricing projection the authoritative record of the current trip.
+
+## 123. Historical Retention Trade-Offs
+
+Historical data can improve investigations, forecasting, pricing, and matching. Full-resolution routes at large scale increase storage cost and privacy exposure. Decide per data class what must remain identifiable, what can be aggregated, and how long it should be accessible, subject to actual policy.
+
+## 124. Data Sovereignty and Physical Placement
+
+Rules can constrain where records are written, processed, replicated, and backed up. Global failover cannot assume any available region is an authorized destination. Put placement rules into data routing, backup configuration, and recovery testing rather than relying on engineers to remember them during incidents.
+
+## 125. Trip Privacy Protection
+
+Movement history can reveal home, work, routines, and relationships between places. Enforce purpose-specific access, encryption at rest, and safe anonymization or aggregation when full detail is unnecessary. Restrict raw-route access and do not assume removing names alone prevents re-identification.
+
+## 126. Tiered Storage for Recent and Historical Trips
+
+Keep recent and active data fast for operations, support, and disputes. Move less frequently used history to slower and cheaper tiers according to access and retention policy. Automate lifecycle transitions, but verify that required investigations can still retrieve records within acceptable time.
+
+## 127. Immutable Audit vs Data Minimization
+
+Some financial, transportation, or safety records may need immutability and reconstructability. Privacy obligations may limit collection or require deletion. Classify records and resolve the applicable obligations rather than apply a single global deletion timer to every trip or location field.
+
+## 128. Data Quality Monitoring
+
+GPS defects, mobile crashes, and payment errors can leave incomplete or contradictory trip records. Validate data, flag anomalies, and route problematic records for repair or review without unnecessarily stopping healthy ingestion. Monitor missing fields, invalid transitions, unexplained payment mismatches, and downstream model impact.
+
+## 129. Disaster Recovery for Operational and Historical Data
+
+Active trips need timely continuation or failover. Historical data may tolerate slower restoration but be difficult or impossible to rebuild if lost. Set recovery-time and acceptable-data-loss objectives separately. Keep copies and restore targets inside approved regions where sovereignty rules require it.
+
+## 130. Sharing Aggregated Trip Data Safely
+
+Cities, planners, and researchers may benefit from transport patterns aggregated over time and geography. Remove or reduce identifying detail and assess whether sparse groups or narrow geographic windows still expose individual trips. Preserve analytical usefulness without giving external consumers raw movement histories by default.
+
+## 131. Machine-Learning Features From Trip History
+
+Build derived features over time, region, or relevant cohorts for ETA, demand forecasting, fraud detection, and matching. Examples include typical delay at a pickup point and local request patterns around events. Produce these on approved historical pipelines instead of running training scans against the live trip database.
+
+## 132. Cost Optimization for Trip History
+
+Use compression for suitable time-series telemetry, partition by useful access patterns, and automate storage tiering. A cheaper archive is valuable only if it can still satisfy required access and recovery. Optimize write, storage, query, and restore costs together.
+
+## 133. Complete Trip-Data Architecture
+
+1. Trip Service maintains durable current lifecycle state.
+2. Trip changes are published reliably to streaming consumers.
+3. Pricing metrics, fraud detection, and dashboards consume timely events.
+4. Historical pipelines retain approved trip and route data.
+5. Tiering moves older data to lower-cost storage.
+6. Privacy and sovereignty define permitted access and placement.
+7. Quality checks surface missing or contradictory records.
+8. Analytics and training transform approved history into useful aggregates and features.
+
+## 134. Trip-Storage Failure Scenarios
+
+- **State commits but event publication fails:** Downstream consumers miss a transition. Use a recoverable publication mechanism; a transactional outbox is one possible design when it fits the store.
+- **Consumer lag:** Pricing or dashboards use old trip data despite a healthy operational database.
+- **Bad data reaches training:** Forecasts or fraud models amplify data defects.
+- **Aggressive archival:** Support queries become too slow.
+- **Unauthorized backup placement:** Recovery breaches the market's storage policy.
+- **Inconsistent audit and deletion rules:** Records may be retained or removed incorrectly.
+- **Analytical overload:** Large scans degrade live trip writes.
+
+## 135. Trip-Storage Design-Review Checklist
+
+What is the authoritative trip state? Which transitions must be durable before acknowledging success? Which consumers need real-time events? What is retained, for how long, and where? Which records must be immutable? How are raw routes protected? What are the hot, warm, and cold tiers? How are quality failures surfaced, and how quickly must active and historical data recover?
+
+---
+
+## 136. End-to-End Ride-Sharing Consistency Flow
+
+| Component | What it owns or provides |
+| --- | --- |
+| Tracking | Validated observations and their arrival path |
+| Location Service | Queryable current view of geographic availability |
+| Matching | Candidate selection and ride-offer decisions, checked against authoritative eligibility |
+| Pricing | Applicable market and price context |
+| Trip Storage | Durable lifecycle state and history |
+
+These states do not update atomically everywhere. Define when freshness is sufficient, where an invariant is enforced, and what happens when a stream or mobile client catches up late. A fresh quote, a stale driver point, and a committed trip status are different types of evidence.
+
+## 137. Cross-Component Data Contracts
+
+| Contract | Meaning to define |
+| --- | --- |
+| Driver position | Driver identity, coordinates, observation time, and whether it can update current state |
+| Pricing output | Zone, quote or version, and when it is valid |
+| Match result | Rider or request, driver, and relevant decision context |
+| Trip event | Trip identity, transition, ordering, and how to handle duplicates or late delivery |
+
+Correct JSON is not enough. Consumers must agree on freshness, validity, and ordering.
+
+## 138. How Failures Propagate
+
+A delayed tracking consumer makes the index stale. Matching sees fewer useful drivers and may make more poor offers. Cancellations distort observed marketplace supply and demand. Pricing reacts to that distorted picture. If those outcomes enter training without quality checks, the next model can reinforce the original problem. Monitor the **flow of data and decisions**, not just service uptime.
+
+## 139. Primary Scalability Bottlenecks
+
+Hot spatial cells and pricing zones, high-frequency location ingest, index churn, ETA fan-out, bounded-time optimization, concurrent zone price calculations, streaming fan-out, and historical scans all scale differently. Find which resource constrains the busiest region before scaling everything together.
+
+## 140. Monitoring and Observability Priorities
+
+- **Tracking and location:** Observation age, stale drivers, geographic hot spots, query latency, candidate counts, and reconnect bursts.
+- **Matching:** Decision latency, time to successful match, acceptance, cancellation, retries, ETA error, and coverage.
+- **Pricing:** Signal freshness, quote version agreement, publication delay, response to prices, and fallback frequency.
+- **Trip data:** Transition failures, event publication gaps, consumer lag, data-quality alerts, and mapping dependency failures where applicable.
+
+## 141. Security and Privacy Architecture
+
+Limit raw location access by purpose, role, and time. Encrypt stored records and reduce precision or aggregate data when suitable. Low-latency safety access can be legitimate without granting unrestricted access to all historical routes. Control exports, regional placement, and access to trip and movement history as first-class system responsibilities.
+
+## 142. Cost Architecture
+
+The cost drivers include mobile radio usage, server ingress, current-state memory, writes, ETA compute, pricing compute, mapping calls, stream retention, and historical storage. Use adaptive updates, batching, caching, compression, partitioning, and tiering to spend most where freshness or reliability matters. Avoid saving money on one component by shifting a larger cost downstream.
+
+## 143. Common Misunderstandings
+
+- The nearest driver is not necessarily the fastest pickup.
+- A spatial index does not fix offline clients or stale observations.
+- More GPS samples do not guarantee better GPS accuracy.
+- A global average does not predict local peaks.
+- Surge affects rider demand **and** driver supply behavior.
+- Current driver positions and durable trip history are different workloads.
+- Eventual consistency still needs freshness rules, conflict handling, and reconciliation.
+
+## 144. Myth vs Reality
+
+| Myth | Reality |
+| --- | --- |
+| One global geospatial store should serve all location workloads | Current search, route history, and analytics need different access patterns |
+| The mathematically optimal match is always best | A fast approximation can beat an answer based on an outdated snapshot |
+| Surge only controls rider demand | It also aims to influence driver supply |
+| Offline clients are rare | Temporary disconnects are normal in mobile systems |
+| Keep everything forever | Storage cost, privacy, sovereignty, and audit requirements can conflict |
+
+## 145. Mini Case: Stadium Event Hot Spot
+
+Thousands request rides in one area. Track the local partition's load and index freshness rather than assuming the whole city is overloaded. Expand candidate search selectively, account for road closures and pickup points in ETA, and consider approaching drivers and trips about to finish before raising prices. Watch fulfillment and neighboring coverage so the response does not merely move the shortage.
+
+## 146. Mini Case: Tunnel Disconnect and Reconnect
+
+A driver on an active trip loses signal. The phone continues supported navigation and buffers points. The server's last observation ages, and the active driver is not treated as ordinary available supply. On reconnect, retain valid historical points as policy permits, apply only the newest valid point to current position, and reconcile trip transitions against the authoritative lifecycle.
+
+## 147. Mini Case: Surge Spike Under Local Regulation
+
+Severe weather causes demand to jump. The model recommends a high multiplier, but applicable policy limits or prohibits it. The rule engine constrains the proposal, and the system publishes one coherent allowed price. Track the shortage separately rather than bypass policy to make the optimization target look better.
+
+## 148. Mini Case: Data Sovereignty and Disaster Recovery
+
+A market requires protected trip data to stay within its boundary. When the primary location fails, a generic cross-border restore can breach policy. Provision and test permitted backups and recovery targets in advance. If no compliant target is available, document the allowed degraded behavior rather than improvising during the outage.
+
+## 149. Guided Architecture Worksheet
+
+1. Pick a city, country, or global scope; estimate local rider and driver peaks.
+2. Choose a spatial index and explain search boundaries and partition behavior.
+3. Define tracking policies for active, waiting, stationary, and offline states.
+4. Decide what makes a driver eligible and how stale updates are rejected.
+5. Define matching objectives, fairness, and acceptable approximation.
+6. Define price zones, demand/supply inputs, policy enforcement, and fallback.
+7. Design operational trip state, streams, historical tiers, and allowed placement.
+8. Walk through a failure in each subsystem and explain what users see.
+9. Select metrics that show freshness, match quality, and safe recovery.
+
+## 150. Interview Questions With Short Answers
+
+1. **How find nearby drivers at scale?** Cover the relevant spatial cells, filter freshness and eligibility, and send a bounded candidate set to ETA.
+2. **Quadtree vs Geohash vs S2?** Adaptive regional subdivision, prefix-based indexing with neighbor handling, or spherical hierarchy for global geometry.
+3. **How ingest a million drivers' updates?** Adaptive client sampling, batching, partitioned ingest, buffering, and independent consumers.
+4. **How prevent ghost drivers?** Filter using capture age, reachability, and authoritative availability, not just the last coordinate.
+5. **Why use ETA?** Roads, traffic, and approach constraints determine actual pickup time.
+6. **How partition matching?** Solve locally first and expand into neighbors when a suitable candidate is unavailable.
+7. **Why care about future supply?** Today's assignment can drain a zone and increase the next riders' wait times.
+8. **How avoid pricing oscillation?** Account for trend and delayed driver response, avoid abrupt overcorrection, and monitor effects.
+9. **What if pricing fails?** Use an allowed, conservative fallback when feasible and alert on degradation.
+10. **How separate active trips from analytics?** Keep authoritative operational state and distribute events to dedicated read and historical pipelines.
+11. **How combine sovereignty and recovery?** Provision and test backups and failover only in approved locations.
+12. **Which data can lag?** Historical views can often lag; assignment and valid trip transitions need stronger checks, and safety signals need timely handling.
+
+## 151. Self-Test With Answer Cues
+
+1. **Why doesn't indexing solve freshness?** An index speeds retrieval of what was written. It cannot make an old or incorrect observation current.
+2. **What is the Geohash boundary problem?** Nearby points can fall in different cells. Cover intersecting neighboring cells.
+3. **Why can a basic quadtree be awkward worldwide?** A flat model needs explicit handling for distortion and global boundaries.
+4. **Why adapt tracking frequency?** Active-trip accuracy is valuable; constant high-frequency updates waste battery and capacity elsewhere.
+5. **Which buffered points must not become current?** Older, invalid, or ineligible observations even if they arrived most recently.
+6. **Name three stream consumers.** Matching needs fresh state, safety needs timely signals, and analytics can often process history later.
+7. **Why might the closest driver arrive later?** Congestion or a road constraint can lengthen the actual route.
+8. **How does greedy matching hurt tomorrow's next request?** It can remove the only available supply from a nearby zone before new requests arrive.
+9. **Why is pricing a feedback loop?** Prices change requests and driver behavior, which change the next pricing inputs.
+10. **Why count expected supply?** Drivers finishing nearby trips can relieve a shortage before a price intervention takes effect.
+11. **What is the audit/privacy conflict?** Some records must be preserved while other data must be minimized or deleted under applicable policy.
+12. **Why is stream lag a product metric?** It can make matches, prices, safety signals, and dashboards wrong even when services are up.
+
+## 152. Quick Revision Sheet: One Mental Model
+
+**Driver phones produce imperfect observations. Tracking turns them into a usable stream. Location Service makes the newest valid positions searchable. Matching ranks eligible candidates using ETA and marketplace objectives. Pricing responds to local supply and demand within policy. Trip Storage preserves the lifecycle and feeds safety, analytics, and learning.**
+
+Always ask: **How fresh must this data be, who owns the decision, and what happens when the input is wrong, late, or unavailable?**
+
+## 153. Top Points to Remember
+
+1. Size for local geographic peaks, not only global averages.
+2. Separate streaming ingestion from spatial querying.
+3. Choose an index for actual scope, boundary behavior, and write churn.
+4. Treat battery, bad GPS, and mobile disconnection as architecture constraints.
+5. Retrieve by geography; rank by practical pickup ETA and broader marketplace needs.
+6. Keep matching, pricing, and supply forecasts aligned.
+7. Separate durable trip state, operational events, and historical analytics.
+8. Define privacy, retention, audit, and sovereignty explicitly.
+9. Measure data freshness and decision outcomes alongside uptime.
+10. Prefer a timely, robust decision over a perfect answer that comes too late.
+
+## 154. Section Conclusion
+
+A ride-sharing platform is a continuous feedback system. Weak tracking makes the index stale. A stale index harms matching. Matching changes where drivers are available. Pricing changes the behavior of both sides. The resulting trips and failures become the data used to improve the system. Optimizing any one service in isolation can therefore make the whole marketplace worse.
+
+**Final takeaway:** Spend freshness and computation where they improve real decisions. Keep authoritative trip state durable, make policy constraints explicit, and design recovery around the fact that phones, networks, and downstream views will sometimes disagree.
+
+> **Revision structure:** All 154 topics retain the handout's order. The notes distinguish tracking from spatial search, candidate retrieval from ranking, price recommendations from policy enforcement, and operational trip state from analytical history. The worked cases show how failures cross those boundaries.
