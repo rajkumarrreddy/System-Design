@@ -1,0 +1,745 @@
+# Section 16: Distributed Transactions
+## Detailed GitHub Revision Notes | 2PC, Sagas, Event Sourcing, and CQRS
+
+In Section 15, we gave Orders, Inventory, Payment, and Shipping separate ownership so they could operate independently. Section 16 asks what happens when they must still deliver **one business outcome**. If Inventory reserves stock and Payment times out, what has actually happened, what can safely happen next, and what should the customer see?
+
+These notes follow all 130 topics in the original handout, in order. Use checkout as the running example: first understand what breaks after decomposition, then compare how each pattern handles the same failure.
+
+> **Source and scope:** Based on the supplied Section 16 handout. References to Amazon, Netflix, Uber, eBay, Airbnb, Stripe, GitHub, and traditional banking are course examples, not verified descriptions of current production internals. Timeout values, retry counts, coordinator recovery, broker guarantees, compensation payloads, retention, projection-lag targets, schema migration, snapshots, and storage choices are implementation decisions unless the handout explicitly specifies them.
+
+---
+
+## 1. Section Overview
+
+A local database can coordinate a transaction when it owns all the writes. Once Orders, Inventory, Payment, and Shipping own separate stores, each can commit independently. One service can finish while another fails or becomes unreachable.
+
+Section 16 compares three responses: coordinate one atomic outcome with **Two-Phase Commit**, manage local commits and compensation with a **Saga**, or change how state is stored and read with **Event Sourcing and CQRS**. These patterns solve different problems and can coexist.
+
+## 2. Detailed Concept Summary
+
+| Topic | Core idea | Main cost |
+| --- | --- | --- |
+| Distributed transaction problem | One business outcome depends on multiple independently committed changes | Partial completion and uncertain remote outcomes |
+| Two-Phase Commit (2PC) | Participants prepare; a coordinator decides commit or abort | Waiting, held resources, coordinator recovery |
+| Saga | A workflow progresses through local commits and compensates when necessary | Intermediate states and explicit business recovery |
+| Event Sourcing | Immutable events are the authoritative history of state changes | Replay, event growth, and schema evolution |
+| CQRS | Commands and queries use models designed for different jobs | Maintaining projections and handling stale reads when projection updates are asynchronous |
+
+## 3. Key Concepts at a Glance
+
+- **Local ACID does not imply global ACID.** A durable order and a durable stock reservation do not prove checkout succeeded.
+- **Timeout means unknown to the caller.** The remote action may already have taken effect.
+- **Prepared is not committed.** This distinction explains why 2PC can block.
+- **Compensation is new business work.** A refund does not erase the original charge.
+- **Choreography distributes the workflow; orchestration centralizes its control.**
+- **Event Sourcing preserves history; CQRS separates writes from queries.**
+- **Keep the strongest invariant local when possible.** A better boundary can eliminate the need for a distributed transaction.
+
+## 4. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Distributed transaction | A business operation whose required changes span multiple independently managed services or stores |
+| ACID | Atomicity, Consistency, Isolation, and Durability |
+| Atomicity | All required changes in the transaction commit, or none do |
+| Eventual consistency | Independently updated views can temporarily disagree and converge after the relevant work is processed |
+| Two-Phase Commit | Distributed atomic-commit protocol with a prepare phase and a final commit or abort phase |
+| Transaction coordinator | Collects prepare votes and determines the final 2PC outcome |
+| Participant | Prepares and then commits or aborts its local part of the transaction |
+| Blocking | A prepared participant cannot safely finish without learning the global decision |
+| Saga | A sequence of local business transactions with explicit failure and compensation paths |
+| Compensation | A new action that reverses or counteracts an earlier business effect |
+| Choreography | Workflow coordination through decentralized event reactions |
+| Orchestration | Workflow coordination through an explicit central controller |
+| Correlation ID | Identifier that connects calls and events belonging to the same business operation |
+| Event Sourcing | Persistence model in which immutable events form the authoritative history |
+| Event stream | Ordered event history for an entity or business process |
+| Replay | Reprocessing stored events to reconstruct state or rebuild a view |
+| CQRS | Command Query Responsibility Segregation |
+| Command | An intention or request to change state |
+| Read model | Data model optimized to answer particular queries |
+| Projection | A view produced by interpreting events into query-friendly state |
+
+## 5. What Students Must Understand
+
+The real question is **how independently committing systems preserve a business invariant**. 2PC makes them wait for one decision. A Saga allows local completion and manages incomplete outcomes. Event Sourcing and CQRS change the source of truth and the query path, but they do not independently guarantee atomicity across services.
+
+When comparing patterns, explain three things: what the user can observe during failure, where the authoritative recovery state lives, and what the team must operate to recover safely.
+
+## 6. What Students Commonly Misunderstand
+
+- Microservices do not inherit one database's global transaction boundary.
+- Eventual consistency is not permission to ignore correctness. The design needs a path to a valid final state.
+- 2PC is not simply a safer Saga. It uses a different failure model and may block while awaiting a global decision.
+- Compensation is not always a literal undo. Refunds, cancellations, and releases have their own rules.
+- Choreography still coordinates through event contracts; orchestration still has distributed failures.
+- Event Sourcing is not ordinary application logging. Replay depends on authoritative business events.
+- CQRS can exist without Event Sourcing. The course teaches them together because event streams can feed useful read projections.
+
+## 7. Concept Map
+
+- **One operation across multiple owners** → identify the invariant → ask whether the boundary can keep it local.
+- **Mandatory cross-system atomic outcome** → evaluate 2PC → prepare → one commit or abort decision → recover blocked participants.
+- **Acceptable intermediate states** → Saga → local commits → forward progress or compensation.
+- **Saga coordination** → choreography for understandable event reactions; orchestration for explicit workflow control.
+- **Authoritative history and specialized queries** → Event Sourcing + CQRS → append events → build projections → manage lag and replay.
+- **All approaches** → identify the source of truth, correlate steps, and make unresolved states observable.
+
+## 8. Architect Mental Model for Distributed Consistency
+
+Start with a failure: **Inventory reserved stock, but Orders cannot tell whether Payment charged the customer.** Is it safe to ship, cancel, or retry the charge? Usually none of those decisions can be made from the timeout alone.
+
+Write down the invariant, the tolerable delay, what can be compensated, and which system can confirm each effect. Decide what work remains available during a partition and what the user sees while the result is unknown. Finally, check that the team can operate the coordinator, messaging, event history, projections, tracing, or recovery tools the answer requires.
+
+## 9. Decision Questions Before Choosing a Pattern
+
+| Dimension | Design question |
+| --- | --- |
+| Consistency | Must every participant agree before the result is considered final? |
+| Availability | What can continue safely while one dependency is unreachable? |
+| Compensation | Can each committed effect be counteracted, and can that action be repeated safely? |
+| Latency | Can the user wait through synchronous phases, or does the workflow need a pending state? |
+| Auditability | Is reconstructing the exact business history a requirement? |
+| Operational maturity | Can the team detect and recover blocked transactions, stuck workflows, or stale projections? |
+
+## 10. Complete High-Level Distributed Consistency Architecture
+
+A request starts a business workflow across service-owned data. Each service has its own local correctness boundary. A **2PC coordinator** can coordinate one atomic outcome; a **Saga** can advance or compensate local commits; **event streams and projections** can record local state changes and propagate them to independently maintained views.
+
+Across the design, correlate the request, messages, and outcomes. Monitor timeouts, prepared transactions, failed compensations, broker or consumer lag, and stale projections according to the pattern chosen. A flow that explains only success is incomplete.
+
+---
+
+## 11. Why Distributed Transactions Appear
+
+The problem appears when one business success depends on changes in multiple independently owned stores. Creating an order, reserving stock, charging the customer, and allocating shipping capacity may once have been one transaction. Once they belong to separate services, no one database automatically commits or rolls back the entire operation.
+
+## 12. E-commerce Order Workflow That Crosses Services
+
+1. **Orders:** Create a pending order.
+2. **Inventory:** Reserve or decrement available stock.
+3. **Payment:** Authorize or charge the customer.
+4. **Shipping:** Reserve delivery capacity or schedule delivery.
+
+The important case is not when all four succeed. It is when Orders and Inventory succeed, Payment is uncertain, and Shipping has not started. Each service can know its own state while nobody yet knows the final checkout outcome.
+
+## 13. ACID Inside One Database
+
+One database engine can enforce transaction guarantees for the data it controls. It can commit the operation as a unit, check supported integrity rules, manage interaction between concurrent transactions, and make committed writes durable. A set of remote calls to different services does not inherit that transaction boundary.
+
+## 14. Atomicity
+
+Atomicity means all required changes in the transaction commit or none do. Inside one database, a failed inventory update can prevent an order insert from committing as part of the same transaction. If Orders already committed to its own store, Inventory's failure cannot undo that write automatically. The application must coordinate a shared atomic decision or manage recovery at the business level.
+
+## 15. Consistency
+
+In ACID, consistency concerns preserving defined integrity rules when a transaction moves data from one valid state to another. It is not identical to **strong consistency across distributed observers**. A local stock rule can remain in Inventory; a rule such as “do not ship an unpaid order” needs a cross-service workflow, contract, or coordination mechanism.
+
+## 16. Isolation
+
+Isolation governs how concurrent transactions interact and what intermediate effects they can observe. Local isolation does not hide an Orders commit from other services while checkout is still running. A reader may see an existing order before Payment finishes. Use explicit states such as `PENDING_PAYMENT` so an intermediate local fact is not interpreted as a final business result.
+
+## 17. Durability
+
+Durability means a committed change survives failures. A durable order record and a durable inventory reservation can coexist with a failed payment. Each store can be doing its job correctly while the overall workflow is unfinished. Durable local writes help recovery; they do not create global atomicity.
+
+## 18. Why ACID Becomes Harder Across Services
+
+No local database owns all participants or can roll back another service's committed data. The network adds delay, duplicate delivery possibilities, and uncertainty about what happened remotely. The choices are to coordinate more strongly, accept independent commits with recovery, or redesign the boundary so the strongest invariant stays local.
+
+## 19. Partial Failure: Order Succeeds, Inventory Fails
+
+Orders commits a record, but Inventory cannot reserve stock. The order exists; fulfillment is not possible yet. Without workflow handling, the user may see an order that appears valid but cannot be completed. An appropriate design keeps it pending, rejects or cancels it when the failure is confirmed, or follows another explicitly modeled business path.
+
+## 20. Payment Failure After Inventory Reservation
+
+In the Amazon-style course example, order details are saved and stock is reduced before a card is declined. If nothing compensates, unusable stock remains tied to an order that will not ship. A valid response might release the reservation, mark the order canceled, and notify the customer. The exact sequence depends on the domain. A confirmed decline and a timeout require different handling.
+
+## 21. Network Failures Are Part of the Business Workflow
+
+A healthy service may be unreachable from a particular caller. A request can arrive while its reply is lost. A slow dependency may finish after the caller stops waiting. These cases affect customer-facing decisions: retrying a charge can duplicate it, and canceling too early can conflict with a late success.
+
+## 22. Timeout Decisions
+
+A timeout bounds how long the caller waits. It does not establish Payment's final state. Instead of waiting indefinitely or immediately assuming failure, a workflow can mark the payment as unresolved, obtain the authoritative result when possible, and then continue or compensate. The handout does not set a universal deadline; use business risk and user experience to decide how long to wait and when to reconcile.
+
+## 23. CAP Theorem Lens for Distributed Transactions
+
+During a network partition, systems cannot always provide both immediate, single-copy agreement and a successful response to every request. Some operations must wait or be rejected to preserve the required consistency; others can make safe local progress and reconcile later. CAP consistency is not the same as ACID consistency or 2PC atomicity. The useful design question is: **What should the product do when required participants cannot communicate?**
+
+## 24. Strong Consistency Path
+
+If an intermediate or one-sided result is unacceptable, require coordination before treating the operation as final. An unavailable participant can then make the operation slow or unavailable. The section uses 2PC as an example of paying this coordination cost for atomic commit, not as a blanket guarantee of global isolation or simultaneous visibility.
+
+## 25. Availability With Eventual Consistency
+
+A service can commit useful local work even if another participant cannot finish immediately. Events, retries, compensation, and reconciliation can move the business process toward a valid final state. Users may see `PENDING` rather than `CONFIRMED`. The design must define what can lag, how failure is detected, and how unresolved states are cleared.
+
+## 26. Referential Integrity After Decomposition
+
+A database can enforce a foreign key between tables it controls. It cannot automatically enforce a foreign key against another service's private store. If Orders refers to a Customer ID, validity and lifecycle rules must be handled through supported contracts and application logic. If those checks dominate every operation, reassess whether the proposed boundary is helping.
+
+## 27. Business Constraints Move Into Application Logic
+
+A business rule that once lived in a database constraint may now need explicit workflow state, verification, retries, compensation, or reconciliation. Separate rules that genuinely require immediate confirmation from those that can tolerate delay. Otherwise, the application either accepts unsafe intermediate states or needlessly puts every service on the critical path.
+
+## 28. Distributed Transaction Debugging
+
+To explain a stuck checkout, correlate the Orders record, Inventory reservation, Payment attempt, broker events, timeouts, and compensations. Independent clocks and retries complicate interpretation, so timestamps alone may not show causality. Use correlation IDs, workflow state, and traces to reconstruct what each component actually did.
+
+## 29. Latency Changes After Distribution
+
+Local work stays within one database boundary. Distributed coordination adds network hops and remote wait time. A sequential user path can accumulate the latency of several operations; coordinated phases can each wait for required participants. The course illustrates the change from short local transactions to slower workflows but gives no universal benchmark.
+
+## 30. Throughput Implications
+
+Held resources reduce the amount of other work a participant can serve. A fast local database does not guarantee high business throughput if transactions spend much of their lifetime waiting for coordination. Asynchronous work can free the user-facing path earlier, but it moves capacity needs into consumers, broker backlogs, compensation, and recovery.
+
+## 31. Three Broad Response Strategies
+
+1. **Preserve atomic semantics:** Evaluate a protocol such as 2PC.
+2. **Model a business workflow:** Use a Saga when partial completion and compensation are permitted.
+3. **Redesign:** Keep related invariants local where possible, or represent state and cross-service propagation differently with events and projections.
+
+## 32. When Avoiding a Distributed Transaction Is Best
+
+If two pieces of data must always change together and almost every workflow coordinates them, the separation may be the problem. Revisit ownership before buying a coordinator or writing complex compensations. A local transaction is often easier to verify and recover than a carefully engineered distributed protocol that should not have been necessary.
+
+---
+
+## 33. Two-Phase Commit Mental Model
+
+2PC separates **“Can you commit?”** from **“Commit now.”** Each participant prepares its part and votes. The coordinator decides whether all commit or all abort. Participants do not finalize independently just because their local work is ready.
+
+## 34. Transaction Coordinator Role
+
+The coordinator knows the participants, gathers prepare votes, determines the global decision, and communicates that decision. Its decision is the authoritative answer for recovery. Coordinator availability and recoverability matter because prepared participants cannot safely invent a replacement answer.
+
+## 35. Prepare Phase
+
+The coordinator asks Orders, Inventory, and Payment whether they can commit their local parts. Each performs enough local work to know whether it can honor the commit and holds the necessary resources. It replies with a vote. A positive vote does not mean the public business operation has completed.
+
+## 36. Participant Prepare Response
+
+- **Yes:** The participant promises it can commit if instructed and waits for the final decision.
+- **No:** The global transaction cannot commit.
+- **Missing vote:** The coordinator does not have unanimous readiness. Before a final decision is made, the simplified lecture flow takes the abort path if the necessary responses cannot be obtained.
+
+A timeout **after** a positive vote does not give the participant permission to abort on its own.
+
+## 37. Commit Phase
+
+If every participant prepares successfully, the coordinator decides commit and sends the decision. Participants finalize the work they prepared and release held resources. A failure while delivering the decision is a recovery problem: the already-selected outcome must be preserved, not changed because one participant missed the message.
+
+## 38. Abort Path
+
+If a participant rejects preparation or required readiness cannot be established before the decision, the coordinator chooses abort. Prepared participants roll back their uncommitted work when they learn the decision. A participant that has not received the decision may still be waiting, even though the coordinator has chosen abort.
+
+## 39. 2PC State Progression
+
+**Begin → prepare → collect votes → decide commit or abort → notify participants → finish.**
+
+The critical failure window is **after a participant has voted yes but before it learns the final decision**. In that window it may hold locks or other resources and cannot safely choose its own outcome.
+
+## 40. Why 2PC Preserves Atomicity
+
+Commit is possible only when all required participants say they can commit. If that condition is not met, participants must abort. Protocol recovery preserves the same decision for each prepared participant. The guarantee concerns the final atomic outcome; it does not mean every node applies that outcome at the exact same instant.
+
+## 41. Banking Transfer Course Example
+
+A transfer across two systems should not end permanently with only the debit or only the credit committed. Strict atomicity may justify synchronous coordination where participants are few and networks are reliable. This is a course illustration, not a claim that all banking systems use 2PC.
+
+## 42. 2PC Blocking Problem
+
+A prepared participant may hold resources while it waits. If the coordinator is unreachable, the participant cannot safely tell whether to commit or abort. The blocked resources can affect unrelated operations that need the same data, so a coordination problem can become a capacity problem.
+
+## 43. Coordinator Failure After Prepare
+
+Suppose Orders, Inventory, and Payment have all voted yes. The coordinator disappears. It might have failed before making a decision, or it might have decided commit and notified only some participants. Those possibilities can look identical to a participant that received no final message. Recovery must resolve the authoritative decision; manual intervention may be required under the system's recovery procedures.
+
+## 44. Why Participants Cannot Decide Alone
+
+Each participant sees its local prepared state and received messages, not the complete global history. A unilateral commit can conflict with a global abort; a unilateral abort can conflict with a global commit. Even knowing that your own data is ready does not tell you what the coordinator decided.
+
+## 45. Network Partition Sensitivity
+
+A network partition can isolate the coordinator from healthy participants. Those participants may remain prepared and unable to finish until the decision becomes reachable. The important trade-off is that atomicity is preserved by giving up progress or availability for affected work during the disruption. The handout does not prescribe a specific recovery algorithm.
+
+## 46. Performance Cost
+
+2PC adds prepare and final-decision communication instead of relying on one local commit. Participants hold resources while waiting, so network latency affects transaction duration. More participants or variable network paths can make the wait harder to predict. No universal timing figure is implied.
+
+## 47. Slowest Participant Effect
+
+The coordinator cannot choose commit until every required positive vote arrives. If Payment is slow to prepare, other participants can stay ready but blocked. The slowest required participant therefore affects both user latency and how long the other participants hold capacity.
+
+## 48. eBay Course Example
+
+The course describes eBay encountering checkout timeouts and recovery work while coordinating payment, inventory, and orders with 2PC, then favoring Saga-style workflows for availability and performance. Use the example to explain the trade-off, not to infer eBay's current implementation.
+
+## 49. Coordinator Bottleneck
+
+Every managed transaction depends on the coordinator's control path. Rising transaction volume can make its capacity, state handling, and recovery shared constraints. A production design must explain how the coordinator is operated and how prepared participants recover when it is unavailable.
+
+## 50. Cloud Deployment Friction
+
+Cloud instances can be replaced, network paths can change, and cross-zone latency can vary. A protocol that relies on synchronous coordination is sensitive to those conditions. Cloud deployment does not make 2PC impossible, but the architecture must justify the availability and resource-holding costs under realistic failure conditions.
+
+## 51. Valid Use Cases for 2PC
+
+Evaluate 2PC when atomicity is non-negotiable, participating systems support the protocol, the number of participants is small, and the business accepts blocking or rejection during disruption. It can also be a temporary option during a legacy migration. Do not assume an ordinary external API can participate in prepare and commit.
+
+## 52. Questions Before Choosing 2PC
+
+Do all participants actually support atomic commit? How long can resources safely stay prepared? What happens when a participant or coordinator is unreachable? Is the participant count and network environment suitable? Would a local boundary or a compensating workflow meet the business requirement with better availability?
+
+## 53. 2PC Failure Scenario Worksheet
+
+**Scenario:** Orders, Inventory, and Payment prepared. The coordinator disappears before you see a decision.
+
+- List the local resources each participant may still hold.
+- Write what each knows: its local vote and the messages it received.
+- Write what it does not know: the authoritative final outcome and what other participants heard.
+- Explain why neither commit nor abort is safe to guess.
+- Identify where operators should look to resolve the decision and release resources correctly.
+
+## 54. 2PC Monitoring and Operations
+
+Track coordinator health, response times, prepare duration, transactions still in the prepared state, resource contention, abort rates, and recovery incidents. Identify prepared transactions by a shared transaction ID. The most useful operational question is not merely “Is the coordinator running?” but “Which transactions are unresolved, and where can we recover each authoritative outcome?”
+
+## 55. Architect Takeaway on 2PC
+
+**Use 2PC when one atomic cross-system outcome is worth blocking, coordination latency, held resources, and reduced availability under failure.** Do not choose it only because it resembles the local database transaction you started with.
+
+---
+
+## 56. Saga Mental Model
+
+A Saga is a long-running workflow made of local transactions. Each owner commits its step independently. If a later step cannot succeed, the workflow may retry, take another allowed branch, or compensate completed effects. The system reaches a valid business outcome without pretending all steps shared one transaction.
+
+## 57. Local Transactions Instead of One Global Transaction
+
+Orders can commit `PENDING`, Inventory can commit a reservation, and Payment can commit a charge in separate local transactions. This preserves service autonomy and avoids holding all participants inside one global commit boundary. The cost is that intermediate states are real and must be named, monitored, and resolved.
+
+## 58. Compensation Instead of Rollback
+
+Rollback discards changes that have not been committed. Compensation acts **after** the original effect exists. Refunding a charge records another payment action; releasing stock closes a reservation. The final business result can be acceptable even though the original action remains visible in history and may not be perfectly reversible.
+
+## 59. E-commerce Saga Example
+
+**Order Created → Inventory Reserved → Payment Processed → Shipping Scheduled.**
+
+Each event follows a successful local step and gives the next participant information to continue. This is the happy path. The complete design also covers rejection, timeout ambiguity, delayed events, duplicate requests, and failure during compensation.
+
+## 60. Saga Forward Path
+
+Specify for each step the owning service, input, local commit, completion evidence, and next transition. A choreographed flow advances through events; an orchestrated flow advances according to stored workflow state and participant results. Be explicit about which step allows the user-facing status to change from pending to confirmed.
+
+## 61. Failure in the Middle of a Saga
+
+Inventory reserved stock, but Payment returns a **confirmed decline**. There is no global rollback. The workflow can request a stock release and mark the order canceled, according to its rules. If Payment merely timed out, first resolve the payment outcome or follow a designed reconciliation path. Treating uncertainty as a decline can leave a customer charged for a canceled order.
+
+## 62. Compensation Semantics
+
+Map each forward action to a meaningful recovery action. A reservation can often be released, a charge can be refunded, and a booked shipment may need cancellation. Once goods have shipped, the recovery may instead be a return or exception process. Compensation can fail, so give it its own status, retry policy, and escalation path.
+
+## 63. Idempotent Compensation
+
+A compensation is idempotent when repeating the same request does not multiply its business effect. If `ReleaseReservation` is delivered twice, available stock should increase only once for that reservation. A repeated refund request should not issue multiple refunds for the same intended compensation. The course does not prescribe a specific key or storage mechanism.
+
+## 64. Choreography Saga Mental Model
+
+Think of a dance troupe reacting to cues. Inventory reacts to `OrderCreated`, Payment reacts to `InventoryReserved`, and each publishes an outcome after doing its local work. There is no central controller deciding every transition. The workflow still exists; it is expressed in event contracts and handlers.
+
+## 65. Choreography Order-Processing Flow
+
+1. Orders creates a pending order and publishes `OrderCreated`.
+2. Inventory reserves stock and publishes `InventoryReserved`.
+3. Payment processes the charge and publishes `PaymentProcessed`.
+4. Shipping schedules delivery and publishes `ShippingScheduled`.
+
+Each service knows the relevant events and its own rules. The failure path must be equally explicit: for example, which services react to a confirmed payment decline, and who reports that compensation finished?
+
+## 66. Choreography Event Chain
+
+Incoming and outgoing event contracts are part of the workflow definition. An analytics consumer can often subscribe to a completion event without modifying the original producer. Adding an **independent subscriber** is different from inserting a required step into checkout; a required step changes the workflow's correctness and failure rules.
+
+## 67. Choreography Strengths
+
+No central workflow controller is required. Consumers can process asynchronously and can temporarily be unavailable without preventing a producer's local commit, provided durable delivery and recovery support that behavior. New independent reactions can be added through subscriptions. These benefits are strongest when the main workflow remains easy to understand.
+
+## 68. Choreography Weaknesses
+
+Logic can become scattered across handlers. To explain a blocked checkout, operators may have to discover which event was published, which handler saw it, and whether the compensation path ran. Large chains hide dependencies and can make it hard to tell which service owns the decision to stop, retry, or reverse work.
+
+## 69. Netflix Recommendation Pipeline Course Example
+
+Viewing events can drive recommendation, trending, and personalization processing independently in the course example. Each consumer can work at its own pace, and new features can subscribe to existing events. The example illustrates decoupled event reactions, not the current architecture of Netflix.
+
+## 70. Orchestration Saga Mental Model
+
+An orchestrator knows the workflow and directs participants through commands or API calls. It records progress, interprets results, and decides whether to proceed, retry, branch, or compensate. It centralizes **workflow control**, not business data ownership or local transactions.
+
+## 71. Orchestrator Responsibilities
+
+- Track the current step and outcome for each Saga instance.
+- Invoke the appropriate participant and interpret its response.
+- Persist enough state to resume after a restart.
+- Distinguish confirmed failures from unresolved results.
+- Decide retries, alternate paths, and compensations.
+- Expose progress, failures, and bottlenecks to operators.
+
+## 72. Uber Trip-Booking Course Example
+
+The course uses fare estimation, driver matching, route planning, and payment authorization to illustrate a workflow with multiple rules and possible branches. Central orchestration can make progress and failure logic easier to inspect. The company reference is illustrative.
+
+## 73. Orchestration Strengths
+
+A state machine makes the intended workflow explicit. Branches, retries, backoff, and compensations can be reviewed together. Centrally recorded progress improves dashboards and support investigations. For example, an operator can see `PAYMENT_OUTCOME_UNKNOWN` without deriving it from several unrelated dashboards.
+
+## 74. Orchestration Weaknesses
+
+The orchestrator can become a bottleneck or a single point of failure without durable state and recovery. It depends on participant contracts and failure semantics. If it starts implementing inventory allocation or payment rules itself, it can become a central business-logic hub that undermines service ownership.
+
+## 75. Choreography vs Orchestration Comparison
+
+| Dimension | Choreography | Orchestration |
+| --- | --- | --- |
+| Control | Event reactions across services | Explicit controller directs participants |
+| State | Distributed across local records and events | Workflow progress stored by the orchestrator |
+| Strength | Decentralized ownership and temporal decoupling | Clear decisions, branching, and visibility |
+| Cost | Harder tracing and compensation visibility | Controller availability and contract coupling |
+| Best fit | Understandable event chains and simple recovery | Complex workflows needing explicit status and recovery |
+
+## 76. Linear Workflow Decision
+
+Choreography fits a relatively linear workflow when each service understands a small set of event contracts and failure handling remains local or obvious. If reviewing a simple business change requires mapping many hidden event reactions, the coordination has outgrown its original simplicity.
+
+## 77. Complex Workflow Decision
+
+Orchestration becomes attractive when the flow has many branches, retries, time-dependent decisions, or cross-step compensations. A central state machine helps make those rules explicit. Service count is not decisive: a small workflow with complicated payment exceptions can justify orchestration sooner than a larger set of independent subscribers.
+
+## 78. Hybrid Choreography and Orchestration
+
+Use orchestration for the critical checkout or booking sequence if it needs explicit control. After confirmation, publish an event that notifications and analytics consume through choreography. Document the boundary: where the authoritative workflow status lives and which subscribers are allowed to lag without changing that status.
+
+## 79. Airbnb Hybrid Course Example
+
+The course describes orchestration for critical booking confirmation and choreography for background work such as review notifications and analytics. The lesson is to match coordination style to business importance and complexity rather than require one strategy everywhere.
+
+## 80. State Management in Choreography
+
+Progress is spread across local records and event history. One service may have published an outcome while another has not consumed it. To reconstruct progress, distinguish **published**, **processed**, and **locally committed**. There is no single orchestrator record that automatically answers where the Saga is.
+
+## 81. State Management in Orchestration
+
+The orchestrator persists the Saga's current step, outcomes it has received, and enough information to resume. If it restarts after asking Payment to charge but before recording the reply, it must reconcile or resume safely rather than blindly issue another charge. The course does not mandate a state-store or workflow framework.
+
+## 82. Observability for Choreography
+
+Follow events across producers, the broker, and consumers. Distinguish a missing publication from consumer lag, a handler failure, or a completed local action whose outcome was not observed. Distributed tracing and correlation help reconstruct the flow without requiring every participant to know the whole process.
+
+## 83. Observability for Orchestration
+
+The workflow record can show which step is active, which retries occurred, and whether compensation is pending. Participant telemetry is still necessary: an orchestrator can observe an Inventory timeout without knowing whether the cause was a database lock, network issue, or overload.
+
+## 84. Correlation IDs
+
+A correlation ID links calls and events for the same purchase, trip, or booking. Propagate it across services and messages to reconstruct the business flow. Do not confuse it with an idempotency identifier: the correlation ID groups the workflow; an operation identifier can distinguish one intended action from another within that workflow.
+
+## 85. Evolving From Choreography to Orchestration
+
+A simple event chain can help discover real coordination needs. If branching, error handling, or visibility become hard to manage, move the critical workflow toward explicit orchestration. Preserve stable service and event contracts where possible so changing the coordination strategy does not require redesigning every participant.
+
+---
+
+## 86. Event Sourcing Mental Model
+
+Instead of storing only **what the state is now**, store **the facts that produced it**. Each accepted state change appends an immutable event. Current state is derived from those events. History is the authoritative model, not a secondary log added for troubleshooting.
+
+## 87. Current-State Storage vs Event History
+
+| Model | What is authoritative? | How do you explain the current state? |
+| --- | --- | --- |
+| Traditional CRUD | The latest row or document | Read the current value; history requires separate records if available |
+| Event Sourcing | The ordered event stream | Apply the events and show the sequence that produced the result |
+
+Event Sourcing is a persistence decision. Merely publishing a message after updating a normal CRUD row does not make the application event-sourced.
+
+## 88. Email Change Example
+
+A user requests an email change. After validation, the write side appends `EmailAddressChanged` to that user's stream. A projection updates the current email. The previous value remains explainable through history rather than disappearing when a row is overwritten. The **command requests** a change; the **event states** that the change occurred.
+
+## 89. Bank Account Statement Analogy
+
+Start at a balance of 0. A deposit of 100 makes it 100, a withdrawal of 30 makes it 70, and a deposit of 20 makes it 90. The statement explains **why** the balance is 90. Use this as a mental model for reconstructing state, not as a claim about banking storage implementations.
+
+## 90. Event Stream as Durable History
+
+An event stream is the ordered sequence for a particular entity or process. A correction adds a new event instead of editing an older event to conceal what happened. Stream ordering does not imply one universal global order across all services. Preserve the ordering needed to reconstruct the entity correctly.
+
+## 91. Reconstructing State by Replay
+
+Read the relevant events in order and apply their state transitions. For example, `OrderCreated` followed by `OrderCanceled` reconstructs a canceled order without deleting its creation history. Replay can also rebuild a lost projection. The handout does not specify snapshots, batching, or optimization algorithms. Rebuilding a view should not accidentally repeat external actions such as refunds or emails.
+
+## 92. CQRS Mental Model
+
+CQRS separates **commands that request change** from **queries that retrieve information**. The write model enforces business rules. The read model is shaped for the screen, report, or query. CQRS does not inherently require Event Sourcing or separate physical databases; the course pairs it with Event Sourcing because projections can be built from events.
+
+## 93. Command Side
+
+A command such as `ChangeEmailAddress` expresses intent. The write side validates it against the current domain state. If accepted in an event-sourced design, the write side appends the resulting event or events. If rejected, it must not record a successful state change that did not happen.
+
+## 94. Query Side
+
+Queries read specialized projections rather than replaying the entire event stream on each request. A customer order screen can read a view containing order status and shipping details, while a reporting query reads a separate aggregate. Each projection must be kept accurate enough for its use case.
+
+## 95. Why Separate Write and Read Models
+
+Writes benefit from a model centered on rules and state transitions. Reads benefit from shapes designed for filtering, joins, aggregation, or display. Separating them lets the same accepted business events feed different views without making the write model satisfy every reporting need.
+
+## 96. Complete Event Sourcing + CQRS Architecture
+
+1. A command enters the write side.
+2. The write model validates the business rules.
+3. Accepted changes append immutable events to the authoritative store or stream.
+4. Projection handlers consume relevant events and update read models.
+5. Query endpoints read those projections without modifying business history.
+6. Other services can consume published business events for their own views or workflows.
+
+If projection updates are asynchronous, success on the write side does not guarantee immediate visibility on every read side.
+
+## 97. Service-Local Event Streams in Microservices
+
+Each service can own its own history. Payment records payment facts; Orders consumes the facts it needs without modifying Payment's data. Consumers may maintain their own view of another service's published information. This can reduce the need for coordinated writes but does not eliminate business invariants that genuinely need immediate cross-service coordination.
+
+## 98. Event-Driven Eventual Consistency
+
+Payment may record `PaymentCaptured` before the Order History projection reflects it. For a period, the authoritative payment stream and the customer-facing view differ in freshness. Convergence depends on successful event processing and recovery, not simply on declaring the system eventually consistent.
+
+## 99. Catch-Up After Consumer Failure
+
+A recovered consumer can process missed events when durable history, sufficient retention, and its progress information allow it. Monitor where it stopped and whether it is catching up. The course does not define retention or delivery guarantees, so do not assume missing events are available forever or automatically processed once.
+
+## 100. Auditability
+
+A complete event history explains how the present state was reached. For orders or payments, that may show attempts, successful transitions, failures, and corrections instead of only a final label. Auditability is a strong reason to accept the added complexity when business users need to reconstruct what happened.
+
+## 101. Debugging Through Replay
+
+Instead of inferring history from scattered logs, inspect and replay the authoritative business events. This can show whether the unexpected result came from the recorded transitions or from projection logic. Reproducible reconstruction depends on usable historical schemas and deterministic application of the relevant event rules.
+
+## 102. Reproducing Complex Bugs
+
+Replay a historical event sequence in an isolated test environment to reproduce a state that depended on many prior actions. Compare the rebuilt result with the expected projection. Replaying business state should be isolated from real-world side effects so a diagnostic exercise does not send actual notifications or payments.
+
+## 103. Amazon Order-Processing Course Example
+
+The course describes order status, inventory allocation, payment attempts, and shipping updates as events that explain an order's history. Customer support can reason from the sequence, not just a current `FAILED` or `SHIPPED` label. Treat this as an illustration of audit and support value.
+
+## 104. Stripe Payment-Processing Course Example
+
+The course illustrates how payment attempts, authorization, capture, refunds, and disputes can form an immutable history. Timestamps and causality help explain the status at a historical point. The example demonstrates why payment domains can value replay and auditability, not how Stripe currently implements them.
+
+## 105. Query Model Complexity
+
+An event stream works well for reconstructing an entity but may be awkward for queries such as “show all delayed orders grouped by region.” Replaying every order at request time is a poor fit for that access pattern. A maintained projection can answer it efficiently, but it introduces another data model and update process to operate.
+
+## 106. Specialized Read Models
+
+A read model may serve a screen, report, dashboard, or notification channel. It can precompute joins, filters, aggregates, and display-friendly fields as events arrive. The gain is faster, simpler queries; the cost is updating, validating, and rebuilding each view when requirements or projection logic change.
+
+## 107. Consistency Lag in Read Models
+
+The write can succeed before an asynchronous projection reflects it. A user who immediately refreshes may briefly see the old value. Decide what the product should show: confirmation based on the command result, a pending indicator, or another appropriately fresh view. Monitor lag against the product's needs; the course specifies no universal target.
+
+## 108. Storage Growth and Retention
+
+Keeping history consumes more storage than keeping only the most recent state. As event streams accumulate, reconstruction, audit, archival, and operational cost need attention. A retention decision affects what can be replayed and explained later. The handout does not prescribe a retention period or snapshot strategy.
+
+## 109. Schema Evolution and Immutable Events
+
+Stored events remain unchanged while code and business schemas evolve. New consumers must still understand relevant old events during replay. For example, a projection cannot assume a field introduced later exists on every older event. Event versioning and compatibility are part of the design; the course does not mandate an upcasting or migration technique.
+
+## 110. GitHub Notifications Course Example
+
+Repository activity supplies events on the write side. Specialized views can support web notifications, email, and mobile push with different filtering and formatting. The course uses this to illustrate how read-side needs can evolve without changing the core meaning of the write-side events.
+
+## 111. Performance Profile of Precomputed Read Models
+
+A dashboard can query a prepared aggregate instead of recomputing it at request time. The work moves into event processing and projection maintenance, where capacity and lag still matter. CQRS does not eliminate the cost of complex queries; it changes when the calculation happens and how often it must be repeated.
+
+## 112. Good Candidates for Event Sourcing and CQRS
+
+Look for an event-oriented domain with strong history, audit, replay, or specialized query requirements. A payment lifecycle with authorization, capture, and refund is more naturally explained through events than a screen that merely edits a few settings. Multiple read views make CQRS more valuable when they justify the ongoing processing and maintenance.
+
+## 113. Weak Candidates: Simple CRUD Systems
+
+If users mostly create, read, update, and delete simple records and rarely need historical reconstruction, ordinary storage and queries may be enough. Event streams, version handling, projection repair, and lag monitoring can be unnecessary overhead. Adopt CQRS or Event Sourcing for their specific benefits, not as a package required by microservices.
+
+## 114. Service Autonomy With Event Streams
+
+Owners control their event histories and publish meaningful business facts. Other services build their own views instead of writing into the producer's store. This preserves autonomy while views converge asynchronously. The event history can explain local state, but a business process that requires compensation still needs explicit coordination.
+
+---
+
+## 115. 2PC vs Saga vs Event Sourcing/CQRS Comparison
+
+| Pattern | Main question it answers | Strength | Main cost |
+| --- | --- | --- | --- |
+| 2PC | How do participants reach one atomic commit or abort outcome? | Cross-system atomic commit | Blocking, synchronous phases, coordinator dependence |
+| Saga | How does a business workflow finish or recover after local commits? | Autonomy and explicit business recovery | Intermediate states, compensation, and tracking |
+| Event Sourcing | What authoritative history produced this state? | Auditability and replay | Storage growth, compatibility, replay operations |
+| CQRS | How can write rules and query paths serve different needs? | Specialized and independently maintained read views | Projection complexity and possible lag |
+
+**Remember:** A Saga can use service-local event sourcing. CQRS can serve the Saga's query views. Neither Event Sourcing nor CQRS substitutes for a necessary atomic commit or compensation policy.
+
+## 116. Consistency Decision Framework
+
+Name the invariant first. If the business cannot accept any one-sided final outcome, check whether one owner can enforce it locally; if not, evaluate strong coordination. If incomplete states are safe and recoverable, a Saga may fit. If the real requirement is to explain state over time or serve several views, evaluate Event Sourcing or CQRS separately.
+
+## 117. Availability Decision Framework
+
+Ask what can safely continue during failure. 2PC may abort or block when a participant is unavailable. A Saga can keep completed local work and resume, compensate, or reconcile later. Projections can catch up after consumers recover. None of these choices means the user should see an unverified success.
+
+## 118. Failure-Recovery Decision Framework
+
+| Pattern | Authoritative recovery information | What recovery does |
+| --- | --- | --- |
+| 2PC | The protocol's global decision and participant records | Resolves prepared participants consistently |
+| Saga | Workflow state plus participants' authoritative local outcomes | Resumes, retries, compensates, or reconciles |
+| Event Sourcing + CQRS | Stored event history and projection progress | Replays events or rebuilds derived views |
+
+Define this before an incident. An operator should know whether to inspect the coordinator, a participant, the Saga record, or the event store before taking action.
+
+## 119. Operational Complexity Comparison
+
+- **2PC:** Coordinator reliability, durable recovery state, preparation timing, blocked resources, and abort visibility.
+- **Choreographed Saga:** Broker and consumer observability, event contracts, correlation, and compensation tracking.
+- **Orchestrated Saga:** Durable workflow state, orchestrator availability, participant integrations, and a view of incomplete work.
+- **Event Sourcing + CQRS:** Durable streams, retention, projection lag, rebuild tooling, schema compatibility, and correctness during replay.
+
+## 120. Complete End-to-End Distributed Consistency Flow
+
+1. Identify the invariant and service ownership before picking a mechanism.
+2. With **2PC**, participants prepare and follow the coordinator's decision.
+3. With **Saga**, participants commit locally and finish, retry, or compensate through the selected coordination style.
+4. With **Event Sourcing + CQRS**, accepted commands append durable facts and asynchronous projections reflect them over time.
+5. Correlate the business operation across services and expose prepared, pending, compensating, lagging, or final states.
+6. Confirm that the recovery path preserves the business invariant when a component fails at the worst possible moment.
+
+## 121. Failure Scenario Review: Checkout
+
+**Scenario:** Order created, stock reserved, Payment times out, Shipping not started.
+
+| Design | Next safe reasoning step |
+| --- | --- |
+| 2PC | This scenario must be mapped to the protocol, not assumed to be three independent commits. If Orders and Inventory are only prepared and Payment never supplied a required vote, the coordinator can decide abort before a commit decision. If a final decision already exists but was not received, recover that decision instead of guessing. |
+| Orchestrated Saga | Persist an unresolved payment state, hold Shipping, and reconcile with Payment. Continue on confirmed success; compensate on confirmed failure or follow a valid cancellation path that accounts for any committed charge. |
+| Choreographed Saga | Do not advance Shipping without the required success event. Define which service resolves the uncertainty, emits the authoritative payment outcome, and triggers stock release or other recovery when appropriate. |
+| Event-sourced design | Inspect authoritative payment events or reconcile with the payment owner. A missing event in an Orders projection can mean lag, not failure. Record the resolved outcome and let a workflow decide whether to continue or compensate. |
+
+**User-facing answer:** Show a pending or unresolved status while the operation is uncertain. Do not report “paid,” “declined,” or “canceled” until you have evidence that supports that status.
+
+## 122. Design Review Checklist
+
+- [ ] State the business invariant and the owner of each piece of data.
+- [ ] Mark which operations must be atomic and which may converge later.
+- [ ] Explain what happens when a remote step succeeds but its response is lost.
+- [ ] Identify meaningful, idempotent compensations and the recovery path if one fails.
+- [ ] Identify where workflow state lives and how it survives a restart.
+- [ ] Correlate related calls and events.
+- [ ] Name the authoritative source used to resolve an incident.
+- [ ] Detect blocked transactions, stuck Sagas, lagging consumers, and stale projections where relevant.
+- [ ] Revisit the boundary to see whether the strongest invariants can stay local.
+
+## 123. Mini Case Study: Strict Transfer vs Resilient Order Flow
+
+- **Strict transfer:** A debit and credit must not finish as a one-sided transfer. If one local boundary cannot own both, evaluate atomic coordination and accept its availability implications.
+- **Resilient checkout:** Ordering, reservation, payment, and delivery can progress separately. Use a Saga if pending states, cancellation, stock release, and other compensations are legitimate business actions.
+- **Auditable workflow:** The business needs to reconstruct every state change and serve several specialized query views. Evaluate Event Sourcing and CQRS, then independently choose how to coordinate cross-service steps.
+
+## 124. Interview Questions With Short Answers
+
+1. **Why is distributed ACID harder?** No local transaction engine controls every service-owned write or failure.
+2. **What are the two 2PC phases?** Prepare and vote, then apply the coordinator's commit or abort decision.
+3. **Why is 2PC blocking?** Prepared participants can hold resources without being able to decide safely on their own.
+4. **What if the coordinator fails after prepare?** Recover the authoritative outcome; participants should not independently assume commit or abort.
+5. **How does Saga differ from 2PC?** A Saga commits locally and recovers through business actions rather than one coordinated atomic commit.
+6. **Choreography vs orchestration?** Event handlers distribute decisions in choreography; an orchestrator explicitly directs and tracks the flow.
+7. **Why is idempotent compensation important?** Retried delivery must not issue duplicate refunds, stock releases, or similar effects.
+8. **How do you observe choreography?** Correlate event publication, consumer processing, local state, traces, and compensation outcomes.
+9. **What does Event Sourcing solve differently?** It makes business history authoritative and replayable; it does not tell a Saga what to compensate.
+10. **Why use CQRS read models?** They serve specific queries without forcing the write model or event stream to answer each one directly.
+11. **What does Event Sourcing cost?** Event growth, schema compatibility, replay, projection maintenance, and operational tooling.
+12. **When avoid distributed coordination?** When a better service boundary can enforce the important rule in one local transaction.
+
+## 125. Self-Test
+
+1. How can local transactions all behave correctly while the business outcome remains wrong?
+2. What separates **prepared** from **committed** in 2PC? Where is the blocking window?
+3. Give a Saga compensation example without calling it a database rollback.
+4. Where would you look for workflow state in choreography and orchestration?
+5. What does a correlation ID connect that an individual service log cannot?
+6. How does the bank statement explain Event Sourcing?
+7. Why can a CQRS projection be fast and temporarily stale?
+8. What happens when new code replays an older event that lacks a newly required field?
+
+**Answer cues:** Local commits do not coordinate the business outcome; a prepared participant is waiting for a decision; refund and release are new actions; state is distributed or centrally tracked; correlation connects the workflow; event history explains current state; projections precompute but can lag; old event versions must remain interpretable.
+
+## 126. Frequently Asked Questions
+
+- **Does every workflow need a Saga?** No. If important changes stay local or there is no cross-service consistency obligation, a Saga may add unnecessary machinery.
+- **Is 2PC always wrong in the cloud?** No. Strict atomicity, a small compatible participant set, and acceptable failure costs can justify it.
+- **Does a Saga guarantee immediate consistency?** No. Local transactions commit at different times, and the workflow explicitly handles what happens in between.
+- **Does Event Sourcing eliminate consistency problems?** No. It preserves trustworthy history when designed correctly; consumers, projections, ordering, and cross-service business rules still need design.
+- **Can Event Sourcing and Saga coexist?** Yes. Local events can record the effects a Saga coordinates. The combination is architecture-specific, not mandatory.
+
+## 127. Myths vs Reality
+
+| Myth | Reality |
+| --- | --- |
+| Local ACID gives global ACID. | Local commits can leave the business operation incomplete. |
+| 2PC has no downside because it is atomic. | Coordination can block, hold resources, and reduce availability. |
+| A Saga automatically rolls everything back. | Compensation is new business work and can fail too. |
+| No central coordinator means no coupling. | Event contracts and hidden workflow assumptions still couple services. |
+| Orchestration removes distributed failures. | It centralizes decisions, not execution or failure domains. |
+| Event Sourcing is just a CRUD audit log. | The event history is authoritative and supports reconstruction. |
+| CQRS makes every query faster for free. | Precomputation costs storage, processing, and sometimes freshness. |
+
+## 128. Quick Revision Sheet
+
+| If you hear... | Remember... |
+| --- | --- |
+| **Partial success** | One or more local effects committed; the business workflow is not necessarily finished. |
+| **Timeout** | The caller stopped waiting. Find the authoritative outcome before acting. |
+| **2PC** | Prepare everyone; follow one commit or abort decision. |
+| **Blocking** | A prepared participant cannot safely finish without learning that decision. |
+| **Saga** | Local commits plus explicit recovery and compensation. |
+| **Choreography** | Events carry cues; participants react independently. |
+| **Orchestration** | A durable workflow controller directs participants and owns progress. |
+| **Event Sourcing** | Store what happened, then derive state from the history. |
+| **CQRS** | Commands change state; queries use a model shaped for reading. |
+| **Projection lag** | The write succeeded, but the read view may not reflect it yet. |
+| **First design question** | Can the invariant stay within one service boundary? |
+
+## 129. Top Points to Remember
+
+1. Ownership boundaries, not the number of API calls, create the distributed transaction problem.
+2. Partial success is a state you must model, not an edge case to dismiss.
+3. A timeout does not prove failure or success.
+4. Strong coordination can trade availability and capacity for atomicity.
+5. 2PC's key distinction is **prepared versus committed**.
+6. A Saga's key distinction is **compensation versus rollback**.
+7. Choreography distributes coordination; orchestration makes workflow control explicit.
+8. Event Sourcing preserves state history; CQRS separates write rules from read concerns.
+9. Monitoring and a recoverable source of truth are part of correctness.
+10. Keep strong invariants local whenever the business boundary allows it.
+
+## 130. Section Conclusion
+
+2PC, Sagas, Event Sourcing, and CQRS are not four interchangeable ways to commit a transaction. **2PC** preserves one atomic outcome through coordination. **Sagas** manage business progress and recovery across local commits. **Event Sourcing** makes history authoritative, and **CQRS** gives queries models suited to their own needs.
+
+**Final takeaway:** Start with the invariant and the worst plausible failure. Keep the invariant local if you can. If you cannot, choose the simplest pattern that preserves the required business outcome, and make it explicit how the system detects, explains, and recovers from an unresolved state.
+
+> **Revision structure:** All 130 topics retain the handout's order. The recurring checkout example connects the concepts, while the comparison tables separate atomic commit, workflow recovery, authoritative history, and query design so they are easier to recall in a design review or interview.
