@@ -1,0 +1,710 @@
+# Section 18: Search Systems
+## Detailed GitHub Revision Notes | Fundamentals, Elasticsearch, Typeahead, and ML Ranking
+
+When you search for `Java tutorials for beginners`, the system cannot read every document while you wait. And if you have typed only `jav`, it should not run a full document search just to suggest what you might type next. Section 18 explains how each part of the search experience gets its own data structures, ranking logic, and latency budget.
+
+> **Source and scope:** These notes follow all 90 topics in the supplied Section 18 handout, in order. Company references and figures are course examples, not independently verified descriptions of current production systems. The small dry runs are illustrative.
+
+---
+
+## 1. Section Purpose: Design Modern Search Systems
+
+A modern search system must first find documents that **could** satisfy the query, then decide which should appear first. Both jobs must remain fast as the corpus and traffic grow. This section starts with inverted indexes and relevance scoring, then adds distributed execution, prefix suggestions, and personalized ranking.
+
+The central idea: **A search engine does not find the best result by inspecting everything. It prepares data in advance, considers a useful candidate set, and spends its limited time ranking that set.**
+
+## 2. Section Overview: Four Layers That Make Search Feel Instant
+
+| Layer | Question it answers | Main techniques |
+| --- | --- | --- |
+| Search fundamentals | How do we find and score relevant documents? | Tokenization, inverted indexes, TF-IDF, BM25, phrase proximity, field boosts |
+| Distributed search | How do we search a corpus spread across machines? | Lucene shards, routing, replicas, parallel execution, result merging |
+| Typeahead | What might the user intend to type next? | Tries, popularity, fuzzy alternatives, caches, debouncing |
+| Personalization | Which relevant results fit this user's current intent? | Behavioral features, ML ranking, privacy controls, generic fallback |
+
+The layers complement one another. A fast trie does not replace a full-text index. An ML ranker does not fix missing candidates. More servers do not fix bad relevance.
+
+## 3. Why Search Cannot Scan Every Document at Query Time
+
+Suppose a user searches for `pizza`. With a full scan, each request must inspect documents about everything from restaurants to Java programming. The work repeats even when thousands of users search for the same term.
+
+An inverted index stores the answer to **“Which documents contain `pizza`?”** before the search arrives. Query-time work becomes selective: read the appropriate lists, combine candidates, calculate useful scores, and return the top results. The system moves work out of the request path; it does not eliminate work altogether.
+
+## 4. Functional Requirements
+
+- Index new or changed documents so users can retrieve them.
+- Retrieve candidates without scanning the entire collection.
+- Rank documents using textual relevance, document structure, and additional quality signals.
+- Distribute indexing and search across machines when needed.
+- Suggest likely completions while the user is typing.
+- Handle typos, abbreviations, popular prefixes, and emerging trends.
+- Personalize when useful context exists and return good general results when it does not.
+- Degrade gracefully. Missing user history should not break completed search; an unavailable trends feed can leave stable completions usable.
+
+## 5. Non-Functional Requirements
+
+- **Latency:** A completed query must be fast; typeahead has an even tighter interaction budget.
+- **Throughput:** One search session can generate several suggestion requests before submission.
+- **Quality:** The engine must retrieve good candidates and rank the most useful ones near the top.
+- **Scale and availability:** Distribute storage and execution; keep suitable copies available when nodes fail.
+- **Memory and freshness:** Prepared indexes, tries, and caches save time, but must fit in memory or be efficient to access and update.
+- **Privacy:** Personal signals need appropriate collection, access, and user controls.
+
+Every new signal has a cost. Larger candidate sets, extra shards, and fuzzier matching may improve quality, but they also use CPU, memory, network capacity, or request time.
+
+## 6. Course Scale and Latency Assumptions
+
+| Course example | What it teaches |
+| --- | --- |
+| A query such as `best pizza near me` answered in under **200 ms** | The complete request has little time for waste |
+| Roughly **8.5 billion Google searches per day** | Repeated computation becomes expensive at high traffic |
+| Billions of documents across hundreds of servers | The corpus and search capacity may need partitioning |
+| Typeahead under **50 ms** | Lookup, ranking, network, and rendering must fit a tighter interaction budget |
+| Five shards with replica copies | Partition count and copy count solve different problems |
+
+Treat the figures as reasoning aids. Do not assume that a fast backend alone guarantees a responsive UI, or that every product needs web-scale infrastructure.
+
+## 7. Architect Mental Model: Do Expensive Organization Before the Query
+
+Prepare each structure for the request it will serve:
+
+- **Inverted index:** Prepare term-to-document relationships.
+- **Shards:** Place documents where independent partitions can search them in parallel.
+- **Trie and cache:** Prepare likely completions for frequently typed prefixes.
+- **Ranking features:** Make useful contextual signals quick to retrieve instead of scanning a user's entire history for every query.
+
+This is a recurring system-design pattern: organize data around the read path that matters, then make updates efficient enough to keep that organization useful.
+
+## 8. End-to-End Search Lifecycle
+
+1. Receive documents and extract searchable fields.
+2. Tokenize and normalize field text.
+3. Write terms and document references to inverted indexes, partitioned and replicated if needed.
+4. While the user types, send qualifying prefixes to the separate suggestion path.
+5. When a query is submitted, analyze it and retrieve candidates from participating shards.
+6. Score candidates using BM25-style relevance, phrase or field signals, and other quality evidence.
+7. Merge results and apply bounded personalization when appropriate.
+8. Return results and observe interactions that can inform future ranking.
+
+**Two feedback loops:** The content loop keeps the index current. The behavior loop helps improve ranking and suggestions. A behavioral update cannot repair a missing document in the index.
+
+## 9. Key Concepts at a Glance
+
+- **Inverted index** changes the retrieval direction: term to documents.
+- **Tokenization and stemming** determine what can match.
+- **TF-IDF and BM25** estimate textual relevance, not intent by themselves.
+- **Shards and replicas** divide the corpus and copy partitions, respectively.
+- **Tries and caches** support fast prefix serving.
+- **Debouncing** reduces request volume before it reaches the backend.
+- **ML ranking** combines query, document, and user evidence over candidates.
+
+## 10. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Posting list | Documents associated with an indexed term; postings can also store information such as positions |
+| Tokenization | Splitting input into searchable units |
+| Stemming | Heuristically reducing related word forms toward a common representation |
+| TF-IDF | Weighting based on frequency within a document and rarity across documents |
+| BM25 | Lexical scoring model that includes frequency saturation and length normalization |
+| Shard | An independent partition of an index |
+| Replica | A copy of a primary shard that can support resilience and reads |
+| Trie | Prefix tree that shares paths between strings |
+| Debouncing | Waiting briefly for input changes to settle before sending a request |
+| Cold start | Too little reliable user history to personalize confidently |
+
+---
+
+## 11. Search Fundamentals: Retrieval Before Ranking
+
+**Retrieval asks:** Which documents should be considered?  
+**Ranking asks:** In what order should those documents appear?
+
+If the intended tutorial never enters the candidate set, no ranking adjustment can put it first. If the tutorial is retrieved but appears below unrelated material, the problem is ordering. Debug these stages separately instead of tuning BM25 for every issue.
+
+## 12. Inverted Index Mental Model
+
+The index reverses the normal document view:
+
+| Term | Posting list |
+| --- | --- |
+| `java` | D1, D3 |
+| `spring` | D2, D3 |
+| `tutorial` | D1, D2 |
+
+For a query requiring `java` **and** `spring`, intersect the first two lists and retrieve D3. For `java` **or** `spring`, combine the lists and retrieve D1, D2, and D3. Whether the query uses an intersection or a broader combination depends on the matching semantics.
+
+In practice, postings may also carry frequency or position information. Positions help distinguish the phrase `Spring Boot` from two words that happen to appear far apart.
+
+## 13. Index Construction and Text Preprocessing
+
+Receiving a document is only the beginning. Extract searchable fields, apply analysis rules, and record the resulting terms. A document's title, body, email field, and product identifier may need different treatment.
+
+**Design test:** Run a few representative documents and queries through the analyzer. Check that they produce tokens that can match. A powerful ranker cannot restore a relationship discarded during preprocessing.
+
+## 14. Tokenization: Break Text Into Searchable Units
+
+A space split is not enough. Chinese text does not mark all word boundaries with spaces the way English often does. German compounds may need treatment that supports searching for their parts. An email address or phone number may need to remain searchable as a structured value.
+
+Also distinguish **splitting** from **normalization**. A tokenizer chooses units; later analysis can connect equivalent forms where appropriate. For example, treating `can't` and `cannot` as related is a normalization decision, not something that automatically follows from splitting on punctuation.
+
+## 15. Stemming: Normalize Related Word Forms
+
+Stemming aims to retrieve related grammatical forms without requiring the user to type each one. A search for `run` may benefit from matching words such as `running` and `runs`. Irregular forms such as `ran` are a reminder that a particular stemmer will not necessarily group every related word.
+
+**Trade-off:** Broader matching can improve **recall**, meaning more relevant documents are found. But over-aggressive stemming can reduce **precision**, meaning a smaller share of returned documents is relevant.
+
+## 16. Query Ambiguity: Matching Words Is Not Understanding Intent
+
+`Apple` could mean the fruit or the company. Both sets of documents can be valid lexical candidates. Ranking needs additional evidence, such as nearby query terms, document fields, freshness, or relevant user context, to decide which meaning is more likely.
+
+Do not eliminate good alternatives merely because one meaning is popular. The user may be expressing a different intent in this query.
+
+## 17. TF-IDF: Term Frequency
+
+**TF asks:** How much does this document discuss the query term?
+
+If a tutorial repeatedly mentions `machine learning`, that is evidence the topic matters to the document. But repeated mentions are only useful when the term helps distinguish the document. A common word appearing many times is not automatically strong evidence of relevance.
+
+## 18. TF-IDF: Inverse Document Frequency
+
+**IDF asks:** How much does this term distinguish documents across the corpus?
+
+A word in nearly every document contributes little identifying evidence. A rarer term can narrow the candidate set and carry more weight. The course's analogy is a common red car versus a rare purple Lamborghini: the rarer description is more identifying.
+
+## 19. TF-IDF Limitations: Length Bias and Repetition
+
+A long page naturally has more opportunities to mention the query term. Basic scoring that relies heavily on raw counts may favor long pages even when a short page answers the query better.
+
+Also, the fiftieth occurrence should not necessarily contribute as much new evidence as the first few. These are the two behaviors the course uses to motivate BM25: **control the effect of length and reduce the benefit of repeated mentions.**
+
+## 20. TF-IDF Worked Reasoning
+
+Imagine a corpus in which `tutorial` appears in almost every document, while `spring` appears in a much smaller set.
+
+- D1 repeats `tutorial` many times but never mentions `spring`.
+- D2 discusses `spring` repeatedly and also mentions `tutorial`.
+- For `spring tutorial`, `spring` supplies stronger evidence of the specific topic because it is more distinctive.
+
+TF is local to the candidate document. IDF describes how informative the term is across the collection. Neither automatically proves that a page answers the user's question.
+
+## 21. BM25 Mental Model
+
+BM25 keeps the useful idea that matching distinctive terms matters. It improves basic frequency-based behavior by normalizing for field length and giving diminishing returns to repeated mentions. The course presents BM25 as Elasticsearch's default relevance model.
+
+Think **“Does this text focus on what the user asked?”**, not **“Which page accumulated the most raw mentions?”**
+
+## 22. BM25 Length Normalization
+
+Compare a short tutorial with a large documentation page. Both contain the query term multiple times. The large page should not win merely because it contains much more text. Length normalization adjusts the frequency contribution relative to length, helping concise and focused content compete.
+
+This is not a blanket rule to rank short documents first. A long document can still be more relevant.
+
+## 23. BM25 Term-Frequency Saturation
+
+The first few mentions of a term can significantly increase evidence that the document is about the topic. After many mentions, each additional occurrence contributes less. That is **saturation**.
+
+For example, a focused React article with a few relevant mentions need not lose to a reference page that repeats `React` dozens of times. Repetition still helps; it simply does not help linearly forever.
+
+## 24. BM25 Tuning Depends on the Corpus
+
+Academic papers, short posts, and product descriptions have different typical lengths and repetition patterns. A configuration that works for one collection can over-penalize longer material in another.
+
+Evaluate changes against representative queries. Include short and long documents, common and rare terms, and cases where the most useful result is known. Tune for search behavior, not just for a cleaner-looking score.
+
+## 25. Multi-Term Queries, Phrases, and Proximity
+
+For `machine learning python`, a document covering all three terms may be more useful than a document covering only one. But coverage is not the whole story: terms close together can indicate a stronger relationship.
+
+For `New York`, an exact phrase can be required or boosted depending on the query. An exact requirement improves precision for that meaning, but it may exclude useful variants. A proximity boost can reward closeness while still allowing looser matches.
+
+## 26. Field Boosting
+
+The same term has different value in different fields. `Java` in a tutorial's title may be stronger evidence than `Java` in an unrelated article's footnote. In e-commerce, a product name can deserve higher weight for product-finding queries, while review text can matter more for queries about real user experiences.
+
+**Design rule:** Boost fields based on what the user is trying to find, not because titles are always more important.
+
+## 27. Query Optimization Even After Indexing
+
+An inverted index avoids reading unrelated documents. That does not make broad queries cheap: common terms can have huge posting lists, intersections still take work, and ranking additional candidates consumes time.
+
+The system often needs only the top results. Optimize for the requested output rather than computing a complete order over every match.
+
+## 28. Early Termination and Skip Lists
+
+- **Skip lists:** Jump ahead within a structured posting list to avoid checking entries that cannot participate in an intersection.
+- **Early termination:** Stop when the execution strategy can determine that remaining work cannot change the requested top results, or when the application explicitly accepts an approximation.
+
+These reduce different costs. A skip list avoids wasted traversal **within** a search. Early termination avoids doing **more** search or scoring work than the result requires.
+
+## 29. Additional Ranking Signals
+
+Lexical scoring is the base, not the whole policy. Freshness can matter for a recent announcement, authority can help identify a trustworthy source, and interaction evidence can help reveal which results users found useful. Phrase and title signals provide structural evidence even before personalization.
+
+Do not let unrelated popularity overwhelm relevance. A popular document is not a good result if it does not answer the query.
+
+## 30. Complete Search-Fundamentals Flow
+
+1. Receive or crawl a document.
+2. Extract fields and tokenize them appropriately.
+3. Normalize or stem where useful.
+4. Write term-to-document relationships to the inverted index.
+5. Analyze the incoming query compatibly.
+6. Retrieve and combine posting lists.
+7. Apply terms, phrases, proximity, and field rules.
+8. Score with BM25-style relevance and suitable supplementary signals.
+9. Skip unnecessary work and return the requested top results.
+
+## 31. Search-Fundamentals Trade-Off Matrix
+
+| Decision | Gain | Cost or risk |
+| --- | --- | --- |
+| More aggressive normalization | Broader recall | False matches |
+| Exact phrase requirement | Strong structural precision | Missed relevant variants |
+| More scoring signals | Potentially better order | Additional computation and tuning |
+| Larger candidate set | More opportunity to find relevant documents | More ranking work |
+| Early stopping | Lower latency | Requires a safe stopping condition or an accepted approximation |
+
+## 32. Search-Fundamentals Design Checks
+
+**Recall sequence:** Preprocess → invert → retrieve → score → optimize.
+
+- Missing document? Check whether it is indexed and what tokens and query constraints were applied.
+- Retrieved but too low? Check length behavior, phrase and field weights, and extra signals.
+- Relevant but slow? Inspect posting-list breadth, scoring work, and requested result size.
+
+Distributing a weak retrieval model scales the weakness. It does not repair it.
+
+---
+
+## 33. Elasticsearch and Distributed Search: Why One Machine Is Not Enough
+
+A single machine can run effective local search, but corpus size, indexing throughput, or query traffic can eventually exceed its practical capacity. Partitioning lets several machines take part.
+
+Distribution also creates a new problem: independent indexes must return local answers that can be merged into one useful response. Search latency now includes network coordination and the slowest necessary shard work.
+
+## 34. Elasticsearch Mental Model: Coordinate Lucene Indexes
+
+**Lucene** provides local inverted indexing and search execution. **Elasticsearch** wraps local search with distributed placement, routing, replication, parallel execution, result merging, and failure handling.
+
+Think of each shard as a local search engine for its own documents. The cluster coordinates those local engines instead of pretending there is one physically shared index.
+
+## 35. Shards: Independent Search Partitions
+
+A primary shard owns one subset of documents. In the course's five-shard example, each shard holds roughly a fifth of the corpus if routing balances the documents.
+
+Each shard can answer the query for its own subset. No shard alone knows the best result across the entire logical index, so a coordinator must combine their local answers.
+
+## 36. Query Fan-Out Across Shards
+
+For ordinary full-text search, the best document may be on any participating shard. The coordinator sends the query to a suitable copy of each relevant shard. Those copies search in parallel and return local results.
+
+Fan-out buys parallelism but adds requests, serialization, and responses to merge. Querying twice as many shards does not guarantee a query finishes twice as fast.
+
+## 37. Coordinator Node: Merge Shard-Local Results
+
+Suppose the caller wants the best two results. Shard A returns scores 9 and 6; Shard B returns 8 and 7. Assuming scores are comparable for this example, the coordinator returns 9 and 8.
+
+Each shard sends its local best candidates, not the global answer. Also distinguish **merging** from **personalized re-ranking**. Merging combines shard results; an optional later ranker can recalculate ordering with additional features.
+
+## 38. Distributed Relevance: Local Statistics vs. Global Precision
+
+A term might be rare in Shard A and common in Shard B. If scoring uses shard-local statistics, the same term can contribute differently across shards. The final order can therefore differ from the order you would get with one index using collection-wide statistics.
+
+The course presents this as a practical trade-off. If exact global comparison matters, investigate what stats your scoring path uses rather than assuming distribution affects only speed.
+
+## 39. Parallel Shard Execution
+
+When work is distributed evenly, shards can process different parts of the corpus simultaneously. This can increase capacity beyond one machine. But user-visible latency includes the time required for the slowest necessary response and the final merge.
+
+Diagnose the slow path before increasing shard count. A slow shard or expensive coordinator step may prevent additional parallelism from helping.
+
+## 40. Deterministic Document Routing With Hashing
+
+On indexing, the cluster needs to decide which primary owns a document. The course explains the default idea as routing based on a hash of the document's ID. The rule must be repeatable so updates reach the same partition.
+
+**Important distinction:** Knowing where one document belongs is different from knowing where the highest-scoring document for a full-text query will be. Predictable write routing does not eliminate ordinary query fan-out.
+
+## 41. Shard Count Is a Long-Term Decision
+
+- **Too few shards:** A small number of partitions carry the load and may limit useful parallelism.
+- **Too many small shards:** Each partition consumes resources, and each query can create more distributed work.
+- **Changing the layout:** A different primary layout can require restructuring or reindexing, so plan for growth without over-partitioning early.
+
+Size for expected corpus growth, current query shapes, and coordination cost, not solely for document count.
+
+## 42. Replicas: Reliability and Read Scaling
+
+A replica copies a primary shard's partition. If one copy is unavailable, another can serve eligible work. Replicas can also serve reads during normal operation, helping distribute query traffic.
+
+**Dry run:** Five primaries and one replica per primary give **10 shard copies**. Each document exists in two copies. A normal search still needs only one eligible copy of each of the five participating partitions, not all ten copies.
+
+## 43. Automatic Shard and Replica Coordination
+
+Applications can send requests to the cluster without implementing their own placement and per-copy routing protocol. Elasticsearch coordinates the distributed work. That abstraction reduces application complexity but does not remove operational responsibilities.
+
+Architects still need to understand shard sizes, placement, read load, failure behavior, and coordinator pressure when diagnosing performance.
+
+## 44. Hot Shards: Balanced Documents Do Not Mean Balanced Work
+
+Hashing can distribute document counts evenly while one shard receives more expensive queries or matches a disproportionate share of popular products. Even when a query fans out to every shard, individual shards can do unequal work.
+
+Inspect activity and resource use per shard. A balanced storage graph does not prove balanced query latency.
+
+## 45. Coordinator Bottleneck
+
+The coordinator collects candidates and partial summaries from many shards. That concentrates network traffic, memory, and merge work at one point for the request. Local searches can be fast while users still experience a slow response.
+
+When investigating latency, separate **local shard time** from **fan-out, transfer, and merge time**.
+
+## 46. Large Result Sets Amplify Merge Work
+
+If 10 shards each send 1,000 candidates, the coordinator can receive up to 10,000 candidates even though the caller wants only the final top 1,000. Result windows are therefore not just a UI setting. Large windows can increase work on every participating shard and at the coordinator.
+
+Return the amount the interaction needs. Do not request a large candidate window for a screen that displays only a small top set unless another stage truly needs it.
+
+## 47. Complex Aggregations Increase Coordination Cost
+
+A search can return document hits and summaries, such as product counts by category. Shards calculate local contributions, but the coordinator still has to reduce them into the final answer. A cheap-looking local aggregation can be expensive when its intermediate results are large or many shards participate.
+
+Capacity depends on **query shape**, not solely on requests per second.
+
+## 48. Shard-Planning Framework
+
+Before selecting a layout, estimate corpus growth, indexing volume, representative query fan-out, read traffic, and acceptable response times. Account for replica copies separately. Identify how to detect hot shards and test large result windows or expensive aggregations before assuming production traffic will be uniform.
+
+**Review question:** Is the current constraint data size, local search capacity, read capacity, or merge overhead? Those constraints do not all call for more primaries.
+
+## 49. Complete Distributed-Search Query Flow
+
+1. Route each document to its owning primary.
+2. Maintain replicas for the desired availability and read capacity.
+3. Receive a query at a coordinating node.
+4. Choose an eligible copy of each participating shard.
+5. Search locally in parallel and produce shard-level top candidates.
+6. Merge those candidates into a global response order.
+7. Fetch or return the information required for the final hits.
+8. Monitor shard latency, load skew, and coordinator resource use.
+
+## 50. Distributed-Search Trade-Off Matrix
+
+| Choice | Benefit | Cost |
+| --- | --- | --- |
+| More primaries | More partitions and possible parallelism | Fan-out and per-shard overhead |
+| More replicas | Availability and read capacity | Storage and compute for more copies |
+| Shard-local scoring | Practical distributed execution | Rankings may differ from global statistics |
+| Larger candidates per shard | More results available for downstream work | More network and merge cost |
+| Hash routing | Repeatable document placement | No guarantee of equal query work |
+
+---
+
+## 51. Typeahead and Autocomplete: A Different Workload
+
+Typeahead predicts useful completions **before** the user submits a full query. The input is partial and may change before a reply arrives. An engine optimized for completed words and document ranking is not automatically the cheapest way to serve suggestions on every input change.
+
+Keep prefix serving separate so its workload and latency budget do not overwhelm full search.
+
+## 52. Partial Input and Request Amplification
+
+Typing `j`, `ja`, `jav`, `java` can produce several suggestion lookups for one final search. Requests for earlier prefixes may become useless before the server finishes them.
+
+The design needs two controls: send fewer unnecessary requests, and make the remaining prefix requests inexpensive. Debouncing addresses the first; prepared prefix structures and caches address the second.
+
+## 53. Trie Mental Model
+
+A trie stores strings as paths from the root. Each step extends the prefix. A terminal marker identifies a complete word or phrase. After following the typed characters, the node and its descendants contain possible completions.
+
+That means an exact prefix lookup does not have to inspect unrelated strings. It follows one logical path to the candidates.
+
+## 54. Shared Prefixes Make Lookup Efficient
+
+`cat`, `car`, and `card` share the path for `ca`. The branch for `car` can itself be a complete suggestion and also lead to `card`.
+
+**Dry run:** Type `ca` and reach the shared node. Type `r` and follow only that branch. You now consider `car` and `card`, not `cat`. Walking to the prefix is cheap; listing every descendant of a popular prefix can still be expensive.
+
+## 55. Suggestion Ranking: Popularity Matters
+
+A prefix can have thousands of valid completions. Alphabetical order does not necessarily put the most useful ones first. The course describes storing popularity signals or likely top completions near prefix nodes, so the server can return a small useful list without evaluating the whole subtree every time.
+
+Use signals such as how often a completion is searched or selected, and refresh them when behavior changes.
+
+## 56. Context Changes the Best Completion
+
+The prefix `snow` can produce different useful suggestions in December and July. The Amazon course example also considers search popularity, browsing, and purchase context.
+
+Separate **candidate generation** from **suggestion ranking**. The trie answers what can complete the prefix. The ranking layer decides which possibilities matter now.
+
+## 57. Large Tries and Changing Trends
+
+Millions of phrases can generate a large tree. Storing popularity metadata or top completions at many nodes adds more memory. Updating all of it frequently can also be expensive.
+
+Plan both serving and refresh. A data structure that is very fast to read but too costly to keep current can still deliver poor suggestions.
+
+## 58. Path Compression
+
+If a chain of trie nodes has no branch or terminal boundary that needs a separate node, it can be compressed into a longer labeled path. This reduces node and pointer overhead while preserving the same prefix relationships.
+
+Compression addresses memory usage. It does not decide which candidates to rank or how often popularity changes should be published.
+
+## 59. Typos, Abbreviations, and Fuzzy Matching
+
+`NYC` is not a literal prefix of `New York City`, and `FBI` is not a literal prefix of its expansion. Misspellings also break exact paths. Support aliases, abbreviation mappings, or bounded fuzzy alternatives so users can still find the intended completion.
+
+The costly approach is comparing every stored phrase against every keystroke. Approximate matching needs a limited search space and a clear latency budget.
+
+## 60. Multiple Tries for Alternate Forms
+
+One course strategy uses separate structures for original text, alternate abbreviation forms, and phonetic representations. Search the relevant structures and merge their candidate lists. Keep exact matches preferred when they are strong, and use alternate representations to fill gaps.
+
+More lookup paths can recover useful suggestions, but they also add memory, refresh work, and merge cost.
+
+## 61. Caching Popular Prefixes
+
+A short prefix such as `a` can receive frequent requests. Cache its ranked completions so repeated requests do not recalculate the same list. Caching reduces work **after** a request is sent.
+
+Popularity does not stay fixed. Consider when the cached list should refresh and whether contextual differences mean two requests should not share the exact same result.
+
+## 62. Freshness vs. Cache Efficiency
+
+A stable cached list can miss a breaking trend. The Twitter course example illustrates combining long-lived popular completions with a fresher overlay for trending topics or hashtags.
+
+**Design idea:** Serve a stable baseline cheaply, then merge in a small set of fresh candidates. This avoids rebuilding the main trie for every short-lived spike while keeping suggestions timely.
+
+## 63. Debouncing Protects the Backend
+
+The client waits briefly for the input to settle instead of issuing a request for every key event. If the user rapidly moves from `j` to `java`, some intermediate prefixes need no request. Too much delay, however, reduces responsiveness.
+
+**Cache vs. debounce:** A cache makes incoming requests cheaper. Debouncing prevents obsolete requests from being sent in the first place.
+
+## 64. Fast Typing and Out-of-Order Responses
+
+A request for `ca` can arrive after the response for `car`. The client should associate each response with the input state that produced it, for example with a request identifier. It must not render an older completion list simply because it arrived last.
+
+Backspace, arrow keys, selecting suggestions, and losing focus also matter. The suggestion box is a small stateful interface, not just a network call tied to keypresses.
+
+## 65. Typeahead Latency Is Stricter Than Search Latency
+
+A user waiting for completed results has submitted a deliberate request. A user typing expects suggestions to follow the interaction. The course uses **under 50 ms** to illustrate the tighter typeahead target.
+
+Count the whole path: input delay, network, lookup, ranking, response, and rendering. Reducing server lookup time alone may not help if the network dominates.
+
+## 66. In-Memory and Geographically Distributed Serving
+
+Keep frequently used prefix structures and completions in memory to avoid slow storage reads. Place serving capacity near users when geographic network delay is important. These choices address different parts of the same latency budget.
+
+The trade-off is operational: more serving locations may require more copies and more careful propagation of refreshed data.
+
+## 67. Complete Typeahead Request Flow
+
+1. User types, deletes, or edits input.
+2. Debounce and capture the current input state.
+3. Check the cache for a popular prefix.
+4. If needed, traverse the exact trie.
+5. Run bounded alternate lookup when useful.
+6. Merge, deduplicate, and prefer strong exact matches.
+7. Apply popularity, trend, seasonality, or allowed personal context.
+8. Return a small suggestion list.
+9. Render it only if the response still belongs to the current input.
+10. Use later selections as evidence for future suggestion ranking.
+
+## 68. Typeahead Trade-Offs and Common Mistakes
+
+- Full document search on each keystroke wastes work intended for completed queries.
+- An unbounded subtree walk makes common prefixes expensive.
+- Heavy fuzzy matching can harm latency and crowd out exact suggestions.
+- Permanent caching misses changes in popularity.
+- No debounce amplifies backend traffic; too much debounce hurts the interaction.
+- Rendering by arrival order makes stale results replace current ones.
+- A trie improves lookup, but usefulness still depends on how completions are ranked.
+
+---
+
+## 69. User Signals: The Foundation of Personalization
+
+General lexical search can retrieve several valid meanings for `Python`. Clicking a programming tutorial suggests one interpretation; selecting a reptile result suggests another. Personalization uses such evidence to improve ordering when the current query is ambiguous.
+
+It is an additional layer, not an excuse to weaken generic search or assume a past preference applies to every future query.
+
+## 70. Clicks, Dwell Time, Returns, and Scrolling
+
+| Signal | What it might tell you | What it does not prove |
+| --- | --- | --- |
+| Click | A result looked promising | The result solved the task |
+| Dwell time | The user spent time on the destination | Longer is always better |
+| Quick return | The user may still need another answer | The first result was always bad |
+| Scrolling | Results near the top may not have met the need | The user was dissatisfied rather than exploring |
+
+Interpret behavior as a **sequence of evidence**, not a perfect relevance label. Someone may leave quickly because the page answered a simple question immediately.
+
+## 71. Rich Implicit Feedback Beyond Clicks
+
+Implicit feedback is behavior observed without asking the user to rate each result. The Netflix course example mentions time of day, pauses, rewinds, and hover duration to illustrate the variety of evidence a learning system can use.
+
+Search has different interactions and objectives. Collect and use signals that add real context to the task, rather than copying recommendation features simply because they are measurable.
+
+## 72. Why Search Personalization Is Harder Than Recommendation
+
+Search queries are varied and often communicate an immediate task. A user asking for a specific error message expects a relevant result now, not a series of exploratory recommendations. The system should not sacrifice the first answer to learn a preference it may never need again.
+
+Use personalization most where it clarifies ambiguity or improves a relevant set. Preserve the value of explicit query terms.
+
+## 73. ML Ranking: Query, Document, and User Features
+
+- **Query features:** The words, structure, or likely meaning of what was asked.
+- **Document features:** Text score, field match, freshness, authority, and other properties of the candidate.
+- **User features:** Permitted recent activity, longer-term interests, or relevant session context.
+
+The model learns how these features interact to order candidates. The handout's Google example of reportedly more than 200 ranking factors illustrates how many signals can be involved; it is not a specification of a proprietary algorithm.
+
+## 74. Filter Bubbles
+
+If past clicks dominate, the system may stop showing alternatives. A user who often selects one news source may still benefit from seeing other relevant sources. Optimizing only immediate engagement can narrow the result set over time.
+
+Preserve relevance and some diversity. Evaluate whether users can still find useful results outside their established patterns.
+
+## 75. Personalization Plus Discovery
+
+The Amazon course example illustrates using browsing or purchases to improve product relevance while retaining popular or highly rated alternatives. The aim is not to show only what the user already knows.
+
+For an exploratory query, good discovery can be part of relevance. For a highly specific query, respect what the user asked rather than forcing novelty into the results.
+
+## 76. Real-Time Personalization Under a Tight Budget
+
+A ranker can be fast while feature retrieval is slow. If each query must wait for a remote scan of raw history, personalization can erase the latency gains of the underlying search system.
+
+Prepare frequently needed features so they are cheap to read. Limit re-ranking to a manageable candidate set. If a feature call cannot finish within budget, fall back to the useful ranking already available.
+
+## 77. Immediate Signals and Long-Term Patterns
+
+Recent behavior answers **“What is the user doing now?”** Longer-term patterns answer **“What has generally been useful to them?”**
+
+In the LinkedIn course example, recently viewed jobs, companies, and added skills indicate current interest, while career progression and patterns from similar users provide broader context. Recent evidence should be allowed to override old preferences when the current task changes.
+
+## 78. Privacy, Transparency, and User Control
+
+Explain what behavioral data is collected and how it influences results. Support controls such as disabling personalization or clearing history, as described by the course. Apply those choices to feature access and ranking behavior, not only to interface labels.
+
+**Architecture consequence:** Personal features must be optional at serving time. The generic path needs to work independently.
+
+## 79. Cold-Start Fallback
+
+A new user, someone with sparse history, or someone who cleared it should still get useful results. Start with general text relevance and other non-personal quality signals. Add personalization gradually as available evidence becomes reliable.
+
+Lack of history is an expected serving state, not an error. A personalization feature outage should also leave a usable generic result path.
+
+## 80. Feature Engineering: Time, Topics, and Seasonality
+
+Raw clicks are just observations. Features summarize patterns the model can use, such as topic variety, activity by time of day or day of week, and seasonal interest. The course uses tax-software interest at different times of the year as a seasonal example.
+
+A feature earns its place if it improves relevant decisions enough to justify its computation, access, and maintenance.
+
+## 81. A/B Testing Personalized Ranking
+
+A new ranker can increase clicks by making results look attractive without making them more satisfying. Compare more than click-through rate: search success, returning to results, continued engagement, and relevant conversion or satisfaction measures can tell a different story.
+
+Check important user segments separately. An average improvement can hide worse results for cold-start users or users expressing unfamiliar intents.
+
+## 82. Personalization While Preserving Discovery
+
+The Spotify course example illustrates ranking `rock` results using subgenre history and listening context while still surfacing new artists. The broader rule is to use context to narrow uncertainty, not to narrow the user's options to familiar items.
+
+A useful ranker balances **what the query says**, **what context suggests**, and **what relevant alternatives deserve exposure**.
+
+## 83. Complete Personalized-Ranking Flow
+
+1. Retrieve a relevant candidate set through the core index.
+2. Establish a general order using text relevance and quality evidence.
+3. Fetch permitted user and session features within a deadline.
+4. Combine query, document, and user features in the ranker.
+5. Preserve relevance and useful discovery.
+6. Fall back to generic ranking if signals are missing, disabled, weak, or too slow.
+7. Return results and observe appropriate feedback.
+8. Evaluate changes using controlled experiments and longer-term outcomes.
+
+---
+
+## 84. Complete End-to-End Search Architecture
+
+| Path | Prepared data | Online work |
+| --- | --- | --- |
+| Content indexing | Extracted fields and analysis rules | Process changes and update inverted indexes |
+| Full search | Shard-local Lucene indexes and replicas | Fan out, retrieve, score, and merge |
+| Typeahead | Trie, cached completions, trends, and alternate forms | Find and rank completions for the current prefix |
+| Personalization | Accessible user and context features | Optionally re-rank relevant results |
+| Learning | Search interactions and evaluation data | Measure outcomes and improve later ranking and suggestions |
+
+**Worked example:** The user types `jav`. Typeahead suggests `java tutorials`. After submission, the full search retrieves and scores documents across shards. If the user recently studied Java basics, a bounded re-ranker may favor a beginner guide. If that context is not available, the lexical and generic quality ranking still returns useful tutorials.
+
+## 85. Cross-Layer Trade-Offs
+
+- **Indexing:** Broader normalization can improve recall while hurting precision.
+- **Distribution:** Parallelism and replicas can improve capacity and resilience while increasing resource and coordination cost.
+- **Typeahead:** Caching saves repeated work but reduces freshness; fuzzy matching adds flexibility but costs time.
+- **Personalization:** More context can improve intent matching while increasing latency, privacy risk, and over-personalization.
+- **Architecture rule:** Improve the layer responsible for the problem. Adding features to all layers increases cost without necessarily improving results.
+
+## 86. Common Misunderstandings
+
+- **“Search is a faster full scan.”** The inverted index changes how candidates are found.
+- **“BM25 understands intent.”** It scores text evidence. Ambiguity can remain.
+- **“More shards always improve performance.”** Parallelism must outweigh networking and merge work.
+- **“Replicas are only backups.”** Eligible replica copies can serve search reads.
+- **“Autocomplete is just filtering strings.”** It also needs ranking, freshness, bounded approximation, and client state handling.
+- **“Personalization replaces generic relevance.”** A strong generic ranker is the fallback and the foundation.
+
+## 87. Mini Case Studies From the Lectures
+
+| Case | What goes wrong | What to do |
+| --- | --- | --- |
+| Ambiguous `Python` query | Lexical matching finds both programming and reptile results | Use relevant context to improve order without hiding useful alternate meanings |
+| Breaking-news prefix | Cached completions miss an emerging topic | Merge a fast trends overlay with stable suggestions |
+| Cold-start user | Personal features are absent | Return a useful generic order and personalize gradually as evidence accumulates |
+
+Use company references to remember the principle: Amazon for contextual suggestions and discovery, Twitter for trending overlays, LinkedIn for short- and long-term context, and Spotify for personalized discovery.
+
+## 88. Guided Search-System Design Worksheet
+
+1. **Corpus:** Name the content, languages, fields, and structured values that must be searchable.
+2. **Analysis:** Pick tokenization and normalization rules. Test `can't` versus `cannot`, compound words, identifiers, and any product-specific examples.
+3. **Retrieval:** Decide what requires all terms, what can use partial matches, and when exact phrases matter.
+4. **Ranking:** Pick field weights and extra quality signals, then test where the intended result lands.
+5. **Distribution:** Estimate corpus growth, primary shards, replicas, query fan-out, and coordinator work.
+6. **Typeahead:** Define exact and alternate paths, hot prefix caching, trend refresh, debouncing, and response ordering.
+7. **Personalization:** List justified signals, the feature retrieval budget, privacy controls, and the generic fallback.
+8. **Evaluation:** Track missing candidates, bad ordering, slow queries, stale suggestions, and whether ranking changes improve search success.
+
+## 89. Interview and Self-Test Questions With Answers
+
+1. **Why is an inverted index faster than a scan?** It stores term-to-document relationships ahead of time, so the query visits prepared candidate lists instead of unrelated text.
+2. **Why is tokenization language dependent?** Languages and structured fields have different boundaries. A space split cannot reliably handle Chinese text, German compounds, emails, or phone numbers.
+3. **TF vs. IDF?** TF is evidence within one document; IDF is distinctiveness across the collection.
+4. **What does BM25 fix?** It reduces the raw-count advantage of long documents and gives diminishing returns to repeated terms.
+5. **Why use phrase proximity and field boosts?** Nearby words can express a relationship, and a match in a meaningful field can be stronger than an incidental occurrence.
+6. **Why fan out and merge?** Any shard may hold the best hit; each sees only its local documents, so a coordinator combines the partial rankings.
+7. **Why can distributed scores differ?** Shard-local term statistics may differ from statistics across the full corpus.
+8. **Why add replicas?** Another copy improves availability and can serve reads without dividing the corpus into more primary partitions.
+9. **Why do hot shards occur after hashing?** Balancing IDs or document counts does not balance query popularity, candidate volume, or execution cost.
+10. **Why is a trie useful?** Following a prefix leads directly to valid completion paths rather than scanning the vocabulary.
+11. **Caching vs. debouncing?** A cache makes a repeated lookup cheaper; debouncing avoids sending some requests at all.
+12. **Why is fuzziness costly?** It explores alternative forms or paths instead of following only one exact prefix.
+13. **What signals go beyond clicks?** Dwell time, quick returns, scrolling, suggestion selections, and useful session context.
+14. **What is cold start?** Too little reliable personal history. Fall back to general ranking.
+15. **Why not optimize only click-through?** A result can attract a click without satisfying the task. Check search success and longer-term indicators too.
+
+## 90. Quick Revision Sheet and Section Conclusion
+
+| When you need to... | Remember... |
+| --- | --- |
+| Retrieve without scanning | Tokenize and build an inverted index |
+| Combine term matches | Use posting-list operations |
+| Score lexical relevance | Use distinctiveness, length normalization, and saturation |
+| Account for meaning in structure | Add phrase proximity and field boosts |
+| Search across machines | Fan out to eligible shard copies and merge local results |
+| Improve availability and read capacity | Use replicas, not necessarily more primary partitions |
+| Suggest during typing | Use a trie, ranked completions, caching, and client request control |
+| Handle missing user history | Fall back to a strong generic ranker |
+| Improve ranking safely | Evaluate usefulness, latency, privacy, and discovery together |
+
+**Final takeaway:** Search feels immediate because the system prepares for the request before it arrives. The index prepares term lookups, shards prepare parallel execution, the trie prepares prefix lookups, and user features prepare optional context. At runtime, retrieve enough good candidates, rank them within budget, and keep the result useful when an optional layer cannot respond.
+
+> **Revision structure:** All 90 topics retain their handout order. The detailed version adds posting-list, shard-merging, and out-of-order typeahead walkthroughs so you can explain why each technique works, not just recall its definition.
