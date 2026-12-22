@@ -1,0 +1,797 @@
+# Section 15: Microservices Architecture
+## Detailed GitHub Revision Notes
+
+Moving from a monolith to microservices can make teams more independent, but it also turns local operations into network interactions that can be slow, unavailable, or only partly successful. These notes follow all 133 topics in the original handout, in order, so you can revise each decision separately and then see how the decisions fit together.
+
+> **Source and scope:** These notes are based on the supplied Section 15 handout. Company and product references are course examples, not independently verified descriptions of current production internals. “Under roughly 20 people” and “fewer than roughly five services” are illustrative guidelines, not cutoffs. The material does not prescribe exact timeouts, retry counts, circuit-breaker thresholds, queue settings, registry consistency rules, health-check intervals, routing algorithms, security protocols, or capacity figures.
+
+---
+
+## 1. Section Overview
+
+The section follows five architectural decisions:
+
+1. **Architecture choice:** Is a single deployment still the simplest way to run the product?
+2. **Service boundaries:** If you split the system, what should each service own?
+3. **Communication:** Which interactions need an immediate reply, and which can finish later?
+4. **API gateway:** How should external clients reach the system without knowing its internal topology?
+5. **Service discovery:** How do callers find healthy instances when addresses change?
+
+These decisions depend on one another. A poorly drawn boundary creates too many network calls. Those calls increase latency and expose the user to more partial failures. A gateway or service mesh can help manage the resulting traffic, but neither fixes the boundary. The objective is **meaningful independence**, not a high service count.
+
+## 2. Detailed Concept Summary
+
+| Concept | Plain-language meaning | Main trade-off |
+| --- | --- | --- |
+| Monolith | One integrated application that ships as a unit | Simple local coordination; capabilities share releases and usually scale together |
+| Microservices | Independently deployed services that own business capabilities | Selective scale and ownership; network failures and more infrastructure |
+| Service boundary | The line around a capability, its rules, and the data it controls | Stronger autonomy if coherent; more coordination if drawn through tightly related work |
+| Synchronous communication | Ask another service and wait | Immediate decision; caller depends on callee latency and availability |
+| Asynchronous communication | Publish work or a fact for later processing | Consumers can be unavailable temporarily; lag, duplicates, ordering, and recovery need design |
+| API gateway | A stable client-facing entry point | Simpler clients; shared availability, latency, security, and configuration risks |
+| Service discovery | Find a reachable, eligible instance of a logical service | Stable service identity despite changing addresses; health and freshness become operational concerns |
+
+## 3. Key Concepts at a Glance
+
+- A monolith can be well modularized and can be replicated. It is not inherently a bad architecture.
+- Microservices buy independent deployment, scaling, ownership, and potentially technology choice.
+- Every remote call adds failure modes: latency, timeout, unreachable target, partial success, or contract mismatch.
+- Split around business capabilities and bounded contexts, not presentation, logic, and persistence layers.
+- Keep data owner-controlled. Share information through contracts, not direct access to private tables.
+- Look at transactions, team structure, change frequency, and load before extracting.
+- Use timeouts, bounded retries, circuit breakers, and safe fallbacks where appropriate.
+- Keep the gateway lean. Keep discovery health-aware. Instrument both.
+- Start with fewer moving parts and let real workload and organizational pressures justify additional infrastructure.
+
+## 4. Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Monolith | Application whose modules are integrated into one main deployment unit |
+| Microservice | Independently operated service focused on a meaningful business capability |
+| Distributed monolith | Separate runtimes whose data, releases, changes, or failures remain tightly coupled |
+| Bounded context | Boundary within which a business concept has one coherent meaning and model |
+| Business capability | Business function such as customer accounts, payments, recommendations, or fulfillment |
+| Data ownership | A service controls its model and storage and exposes access through supported contracts |
+| Transaction boundary | Set of operations that must succeed or roll back together |
+| Synchronous communication | The current operation waits for the dependency's answer |
+| Asynchronous communication | The producer does not wait for the consumer to finish processing |
+| Temporal coupling | Components need to be available at the same time for an interaction to complete |
+| Eventual consistency | Related views can differ temporarily and converge after changes are processed |
+| Circuit breaker | Pattern that temporarily stops calls to a failing dependency so callers can fail fast or fall back |
+| API gateway | Stable client-facing entry point for routing and shared API policies |
+| Service registry | Directory of service instances and their locations or health |
+| Service discovery | Mechanism for locating eligible current instances of a named service |
+| Client-side discovery | The caller or its local proxy chooses an instance from discovery information |
+| Server-side discovery | A known routing endpoint selects the target on the caller's behalf |
+| Service mesh | Infrastructure layer that applies common service-to-service traffic and telemetry policies |
+| Conway's Law | Observation that a system's structure tends to reflect how its organization communicates |
+
+## 5. What Students Must Understand
+
+A service should make at least one important thing meaningfully more independent: ownership, releases, scaling, change, or recovery. Separate deployment pipelines are not enough if teams still coordinate every schema change and release. Data ownership is therefore part of architecture, not a database convention.
+
+Also distinguish **how a system is built** from **how it behaves under failure**. A fast synchronous call seems like a local call until the remote process slows down. An asynchronous workflow seems independent until a consumer stops processing and nobody notices. A gateway or registry may simplify application code while becoming critical infrastructure that the organization must operate.
+
+## 6. What Students Commonly Misunderstand
+
+- **“Microservices are the mature form of a monolith.”** Both fit different constraints.
+- **“One layer per service.”** That often moves the same tightly coupled workflow onto the network.
+- **“Small is always good.”** Too-small services create chatter; too-large services recreate shared ownership and scaling problems.
+- **“Asynchronous means reliable by default.”** It changes how failures appear and how recovery works.
+- **“A gateway simplifies everything.”** It simplifies clients by moving responsibility to shared infrastructure.
+- **“Discovery means DNS.”** DNS can provide naming, but you still need to understand health, selection, failover, and trust.
+- **“Boundaries must be right on day one.”** Boundaries should evolve as real usage clarifies the domain.
+
+## 7. Concept Map
+
+- **Architecture choice** → monolith → one deployment → local calls → shared scaling and release boundary.
+- **Architecture choice** → microservices → independent capabilities → explicit contracts → network and platform costs.
+- **Service design** → capability → bounded context → owned data → independently changeable implementation.
+- **Synchronous path** → immediate answer → runtime coupling → timeout, circuit breaker, or fallback.
+- **Asynchronous path** → producer and consumer work at different times → eventual consistency → backlog, ordering, and recovery policies.
+- **External access** → gateway → route, authenticate, rate limit, aggregate, observe, or translate.
+- **Internal routing** → logical name → discovery and health → instance selection.
+- **Operations** → deployment automation, ownership, metrics, health checks, and tracing.
+
+## 8. Architect Mental Model
+
+Before creating a service, ask what actually needs to be independent. Does this business capability need its own release cadence, owner, capacity, data model, or failure boundary? Which operations must be atomic, and which can reconcile later? Could the team handle production issues for the capability without another team's help?
+
+Then walk the failure path. If a dependency is slow, can the caller fail fast or return a reduced result? If instances move, how does traffic find the new ones? If a user's request fails across a gateway, two services, and a broker, can an operator tell where it broke?
+
+## 9. Microservices Decision Framework
+
+- **Favor a monolith:** Small team, unsettled domain, moderate load, fast releases, and no strong need for selective scaling.
+- **Consider microservices:** Repeated cross-team release blockers, visible capability boundaries, materially different capacity needs, or different rates of change.
+- **Do not split merely because:** The codebase is large, a framework makes it easy, or a diagram looks more sophisticated.
+- **Use an evolutionary path:** Keep good module boundaries first. Extract a capability after observing a persistent problem that a separate deployment or owner can solve.
+- **Decision test:** Name the problem, explain why a module inside the monolith cannot solve it, and identify how you will measure the benefit.
+
+## 10. Complete High-Level Microservices Architecture
+
+Clients call a stable entry point, often a gateway if the client surface warrants one. The gateway applies shared policy and routes to a business service. Discovery and load balancing locate a healthy instance. That service works against its owned data, makes bounded synchronous calls for immediate decisions, and publishes messages for deferred work.
+
+The supporting platform handles health, deployment automation, monitoring, and traces. If repeated traffic policies warrant it, a service mesh can standardize internal routing and resilience. Independent ownership works only when the service's data, contracts, deployment, and operations all support it.
+
+## 11. Section Requirements and Design Constraints
+
+**Functional expectations:** Support cross-service workflows, hide changing internal addresses from clients, route to healthy instances, and support both immediate decisions and deferred processing.
+
+**Non-functional pressures:** Preserve independent releases and scaling, contain dependency failures, protect private data models, keep gateway and discovery infrastructure available, and provide telemetry across services, brokers, and routing infrastructure.
+
+---
+
+## 12. Monolith Mental Model
+
+The course compares a monolith to a house: plumbing, wiring, and structure form one unit. Similarly, the modules inside a monolith ship together and communicate locally within each running copy. This does **not** mean the whole product can have only one server or that the code cannot have clear internal modules. It means the main deployment boundary is shared.
+
+## 13. Why Monoliths Are Operationally Simple
+
+Developers integrate changes within one application boundary. Tests can exercise the assembled application, deployment is coordinated as one release, and debugging can often stay within one execution environment. Internal compatibility is checked during integration instead of negotiated across independently versioned network contracts. The Shopify example illustrates that a well-organized monolith can support rapid delivery rather than merely serve as a temporary architecture.
+
+## 14. Monolith Performance Advantage: Local Calls
+
+Calling another module in-process generally avoids network transit, request serialization, remote-process outages, and discovery. It does not guarantee the application is fast; a local method can still perform expensive work. The advantage is that the interaction itself has fewer distributed failure modes. When extracting a module, ask what benefit justifies replacing those calls with remote interactions.
+
+## 15. Where Monoliths Begin to Hurt
+
+Growth can make navigation, ownership, and releases harder. Multiple teams touch the same application, collide on changes, and wait for a shared release. A small feature may trigger broad regression testing because the whole unit ships. Long deployments and repeated cross-team blocking are evidence to investigate, but first check whether stronger modules and ownership rules would solve the problem without distribution.
+
+## 16. Monolith Scaling Constraint
+
+Suppose authentication needs much more capacity than payment processing. Replicating a monolith adds capacity for both, even when payments do not need it. If that difference is large and sustained, extracting authentication may make capacity allocation more efficient. A temporary traffic spike or a bottleneck that can be fixed inside the application is a weaker case for introducing a new service.
+
+## 17. Monolith vs Microservices Comparison
+
+| Dimension | Monolith | Microservices |
+| --- | --- | --- |
+| Release | One coordinated deployment | Capability-specific deployment where contracts permit |
+| Calls | Local between application modules | Network requests and messages |
+| Capacity | Commonly scale the whole unit | Scale individual services |
+| Ownership | Can be modular, but shares a release boundary | Can align one team to an end-to-end capability |
+| Debugging | More behavior within one application | Requires cross-service correlation and tracing |
+| Failure | Fewer issues from internal network hops | Must manage dependency outages and ambiguous outcomes |
+
+**Architect rule:** Compare the autonomy you need with the operational complexity your team can handle, not just theoretical scalability.
+
+## 18. Microservices Mental Model
+
+A microservice owns a business capability and an operational lifecycle: implementation, data responsibility, contracts, deployment, and production behavior. Its value is not measured by code size or repository count. If separate processes still require synchronized releases and shared schema changes, the result may be a distributed monolith. The Netflix course example illustrates separable capabilities such as streaming, billing, recommendations, and content delivery.
+
+## 19. Independent Deployment and Team Autonomy
+
+A team can release changes to a capability without redeploying unrelated capabilities when the service's contracts remain compatible. For example, recommendation ranking can change without an Accounts release if Accounts does not depend on ranking internals. End-to-end ownership means the team also owns the service's operational health. If all teams must deploy together, the release benefit has not materialized.
+
+## 20. Technology Choice per Service
+
+One service might use Java, another Python, and another Node.js if their workloads or tooling needs differ. That freedom has a cost: each additional stack needs build tooling, upgrades, security maintenance, debugging knowledge, and operational support. Use different technology where it solves a real capability problem, not just because every team is free to choose.
+
+## 21. Independent Scaling
+
+A hot capability can receive more replicas or a different resource profile without multiplying unrelated components. A timeline-style read path may need much more throughput than account administration. The stronger the sustained difference in CPU, memory, throughput, latency, or traffic, the more useful selective scaling becomes. Independent scaling still needs a coherent data and ownership boundary.
+
+## 22. Distributed-Systems Complexity Tax
+
+A function call has a local execution boundary. A remote request crosses a network and a separate failure domain. The request can arrive and commit successfully while its reply is lost. From the caller's perspective, a timeout can therefore mean **unknown outcome**, not necessarily failure. This distinction matters when retrying payments, reservations, or other writes that should not happen twice.
+
+## 23. Operational Overhead of Microservices
+
+Each service adds a deployable artifact, configuration, security policy, health checks, metrics, logs, traces, and production ownership. The system also needs discovery, load balancing, and deployment orchestration. The Uber course example warns that a very large service count can make consolidation worthwhile. Before adding another service, ask who will operate it and what recurring platform work the split adds.
+
+## 24. When a Monolith Is the Better Starting Point
+
+Choose a monolith when speed of learning and delivery outweigh the need for independent deployments. A small team still changing how users, checkout, or pricing work can revise internal modules more easily than several external APIs. The course's “under roughly 20 people” illustration is not a team-size rule. Domain uncertainty and actual delivery friction matter more than the number alone.
+
+## 25. Evolutionary Extraction from Monolith to Services
+
+Observe which modules repeatedly diverge in ownership, load, or release cadence. Extract a proven capability rather than rewriting the entire system into guessed service boundaries. The course describes GitHub gradually separating supporting capabilities such as authentication, Git storage, and notifications while keeping a Rails core. The general lesson is to make one justified extraction, observe its effect, and use that evidence for the next decision.
+
+## 26. Red Flags That Decomposition May Be Justified
+
+- Deployments take hours due to broad testing or coordination.
+- Unrelated teams wait on the same release.
+- One capability needs much more capacity than its neighbors.
+- Repeated ownership conflicts prevent a team from changing a domain independently.
+
+These are investigation signals. If a release takes hours due to weak automation, a service split can multiply the same slow process rather than fix it.
+
+## 27. Warning Signs That the Organization Is Not Ready
+
+The domain has no clear boundaries, monitoring cannot locate failures across services, and the team lacks tools or experience for diagnosing partial outages. A move is especially risky if management expects it to repair poor requirements, weak ownership, or weak development practices. Strengthen the fundamentals and the deployment platform before multiplying independently failing components.
+
+## 28. Hybrid Architecture Is a Valid Outcome
+
+One organization can run high-scale business areas as microservices while keeping smaller internal products monolithic. The Amazon example illustrates why architecture is a decision for a particular workload and team, not an organization-wide badge. A single product can also keep a modular core while extracting only unusually demanding or independently owned capabilities.
+
+## 29. Microservices Do Not Fix Weak Fundamentals
+
+Unclear requirements remain unclear across an API. Weak testing becomes harder to manage when more versions must coexist. Unclear ownership becomes harder to diagnose when several teams can plausibly own a failure. Fix those problems directly, then ask whether a specific remaining constraint requires distribution.
+
+## 30. Monolith-to-Microservices Decision Worksheet
+
+1. List the three most costly issues in the current architecture.
+2. Label each: release coupling, team coordination, scaling, data or domain ownership, or unrelated to service boundaries.
+3. For each extraction, record the capability, owner, owned data, external contract, scaling reason, release reason, and added operational responsibilities.
+4. Define a before-and-after measure: deployment lead time, dependencies per release, resource usage, or failure impact.
+5. Reject the split if you can describe the new network calls but not the independence they buy.
+
+## 31. Mini Case Study: Early-Stage Product
+
+A small team changes pricing, account rules, checkout, and recommendations every week. Traffic is moderate and deployment is fast. Keep one modular deployment while the domain is fluid. A service split would harden contracts before the team understands what should be stable. **Review question:** Is there a concrete problem that clearer modules, ownership, or local scaling cannot solve?
+
+## 32. Mini Case Study: Organizational Scaling Pressure
+
+Several teams own different capabilities, releases repeatedly require coordination, and one high-traffic area changes its data model more often. This is a stronger extraction candidate because ownership, load, and rate of change point in the same direction. **Review question:** Can the extracted team own its data and deploy alone, or will shared transactions and schema dependencies preserve the old coupling?
+
+## 33. Architecture-Choice Review Questions
+
+- What exact pain justifies distribution, and which capability should be extracted first?
+- Can the service own its data, release independently, and support itself in production?
+- What new failures enter the user path?
+- Which platform capabilities must exist before traffic moves?
+- What evidence will tell you that lead time, scale, reliability, or ownership improved?
+
+---
+
+## 34. Service Boundary Mental Model
+
+A boundary encloses a capability that can make most implementation decisions without involving its neighbors. Inside are its rules, data, and implementation. Outside are contracts others intentionally depend on. A good boundary removes coordination. A bad one simply replaces local coordination with remote calls and team handoffs.
+
+## 35. Business Capabilities, Not Technical Layers
+
+Group work around accounts, catalog, fulfillment, payments, search, or recommendations. Each capability owns a meaningful slice from interface through business rules to persistence. Splitting the presentation, business logic, and data-access layers into separate services leaves every feature dependent on all three layers. The Amazon course examples show what business-oriented decomposition looks like instead.
+
+## 36. Bounded Contexts
+
+The same word can mean different things in different domains. For **Inventory**, a product may mean a stock-keeping item, available units, and reservation state. For **Recommendations**, it may mean a candidate with ranking features. Those representations can evolve separately. Share the meaning required by the contract, not one universal internal model.
+
+## 37. Service Data Ownership and API Contract
+
+If Orders needs customer information, it should call the Customer contract or consume information the Customer service exposes through an event. It should not query the service's private tables. The owning team can then change its schema, storage engine, or indexing without forcing consumers to change. Netflix's content-metadata example illustrates obtaining information through the owner rather than through underlying storage.
+
+## 38. Why Direct Cross-Service Database Access Is Dangerous
+
+A direct query may look cheaper than an API call, but consumers begin relying on column names, table relationships, indexes, and undocumented data semantics. The owner may not even know which callers will break when it changes a schema. If several teams also write the same records, enforcing one set of business rules becomes harder. The service diagram can show separation while the database still forces coordinated releases.
+
+## 39. Anti-Pattern: Technical-Layer Services
+
+A `UI Service → Business Logic Service → Data Access Service` chain usually means every business action crosses several services in sequence. The layers cannot ship a capability independently, yet each hop can add latency and fail. Separate a layer only if there is a concrete platform or business reason, not because the code already has that folder structure.
+
+## 40. Anti-Pattern: Services That Are Too Fine-Grained
+
+Account creation, basic authentication, and profile updates can be parts of one user lifecycle. Turning each into a service is questionable if they share data, release together, and participate in the same workflow. Separate them only if something real differs, such as independent security ownership, capacity, or a stable business contract.
+
+## 41. Anti-Pattern: Services That Are Too Coarse-Grained
+
+A mini-monolith gathers unrelated domains behind one service name. Multiple teams still change it, unrelated traffic still scales together, and one release can affect many capabilities. The remedy is not automatically to split by size. Identify which responsibilities are genuinely independent and which must still work together.
+
+## 42. Transaction Boundaries as a Service-Boundary Signal
+
+If several writes must commit or roll back as a unit, keeping them within one service often preserves a simpler transaction. If work can complete separately and reconcile later, distribution is more plausible. A synchronous call can check an invariant or confirm a result, but it does not make two services' database writes atomic. Ask what must remain true if either side fails halfway through.
+
+## 43. Data-Access Patterns as a Service-Boundary Signal
+
+Operations that repeatedly read and write the same data in one business workflow are strong candidates to remain together. A capability that needs only a stable read projection or event can be more independent. Study how data is used, not just where tables happen to be stored today.
+
+## 44. Eventual Consistency Can Enable Service Separation
+
+The Shopify course example contrasts catalog and inventory work that needed close coordination with billing and order work that could sometimes proceed independently. The useful distinction is not the company arrangement. It is whether the business can tolerate one capability learning about another's change later. Define the lag the workflow can tolerate and what each party may observe before their views converge.
+
+## 45. Team Structure and Conway's Law
+
+System boundaries tend to mirror the organization. If one payments team owns payment rules, data, releases, and support, its service boundary can match the way it works. If five teams must approve every change to the capability, an independent deployment alone will not remove coordination. The Spotify squad example illustrates alignment around search, playlists, and recommendations without implying you should copy its team structure.
+
+## 46. Rate of Change as a Boundary Signal
+
+Stable account functions and continuously tuned recommendation algorithms may fit different release cadences. A separate ranking boundary can let the team experiment without redeploying the stable core. The Facebook News Feed example illustrates this difference in change frequency. Verify that faster releases are actually possible once consumers and data dependencies are accounted for.
+
+## 47. Scaling Requirements as a Boundary Signal
+
+Timeline reads may be frequent and throughput-heavy while account administration is lower volume. Separate capacity can reduce over-provisioning if these differences persist. If service traffic rises and falls together and uses similar resources, selective scaling alone is not a strong reason to split.
+
+## 48. Service-Boundary Decision Scorecard
+
+| Signal | Question |
+| --- | --- |
+| Business cohesion | Does this group own one understandable capability? |
+| Data cohesion | Does it work on the same owned data and invariants? |
+| Ownership | Can one team own it through production support? |
+| Release cadence | Does it need to ship independently? |
+| Scaling | Does it have materially different load or performance needs? |
+| Failure isolation | Does extraction keep unrelated workflows available? |
+| Communication cost | How much extra synchronous chatter would the split create? |
+| Evolution | Can the boundary change if the assumptions prove wrong? |
+
+## 49. Start With Fewer, Larger Services
+
+If distribution is justified but the domain is still evolving, prefer a small set of cohesive services. That limits operational overhead and avoids publishing many contracts around assumptions you have not tested. “Larger” means cohesively grouped, not an excuse to put unrelated responsibilities back together.
+
+## 50. Why Splitting Later Can Be Easier Than Merging Later
+
+Established services accumulate separate schemas, APIs, consumers, ownership, and release practices. Merging them may require consumer migration, data reconciliation, and organizational change all at once. Keeping an uncertain boundary internal leaves fewer external promises to undo. This is a reason to be conservative, not a guarantee that every future split will be easy.
+
+## 51. Service Boundaries Must Evolve
+
+A capability may grow large enough for its own owner or resource profile, or two services may turn out to be parts of one workflow. Splitting, merging, or reorganizing is normal when evidence changes. Watch for frequent coordinated deployments, increasing synchronous chatter, and repeated workarounds around ownership.
+
+## 52. Service-Boundary Failure Scenarios
+
+1. **Distributed monolith:** One feature requires code changes and coordinated deployments in several services.
+2. **Shared database:** A private schema change unexpectedly breaks other teams' queries.
+3. **Chatty boundary:** One user action crosses a chain of tiny services for what should be cohesive work.
+4. **Mini-monolith:** One service becomes the place every team changes unrelated behavior.
+
+## 53. Service-Boundary Design Review Questions
+
+Which capability, data, invariants, and production responsibilities does the service own? Who can modify its data? Which operations must commit together and which can lag? How many network hops does the normal workflow cross? Could the owner replace its storage independently? What future evidence would make you merge or split the boundary?
+
+## 54. Guided Worksheet: Discover a Service Boundary
+
+Choose a workflow. List its actors, decisions, data changes, invariants, dependencies, and follow-up work. Group those steps by capability. Mark atomic actions, deferrable actions, team owners, change cadence, and load. A candidate is stronger when several signals agree. If the code moves but ownership, transactions, and releases remain coupled, the boundary is weak.
+
+## 55. Mini Case Study: User Lifecycle Fragmentation
+
+Suppose account creation, authentication, profile updates, and basic lifecycle operations are proposed as separate services. Ask whether they actually have different owners, data, scale, or release needs. If the answer is no and each account workflow now requires several calls, start with one cohesive capability. If a distinct responsibility later has strong evidence for independence, reconsider the split.
+
+## 56. Mini Case Study: Catalog, Inventory, Orders, and Billing
+
+Draw transaction boundaries before naming services. Identify which operations must confirm or commit together and which can finish independently. For example, if checkout cannot accept an order without stock confirmation, that decision belongs in the critical path. A later billing or order update may be separable only if the business allows it. Treat the Shopify arrangement as course framing, not a claim about current internals.
+
+## 57. Service-Boundary Myths Versus Reality
+
+- **One table = one service:** No. Workflow cohesion and business responsibility come first.
+- **Smaller means more independent:** No. Finer boundaries can increase coordination.
+- **One shared business noun needs one shared model:** No. Contexts can model it differently.
+- **Boundaries must never move:** No. Evolve them as evidence changes.
+- **Team structure is irrelevant:** No. Ownership and communication channels affect practical autonomy.
+
+---
+
+## 58. Service Communication Mental Model
+
+The question is not “Which method should I call?” It is “Does this operation need the other service's answer now?” Synchronous communication resembles a phone call: you wait for the response. Asynchronous communication resembles a text message: the other party can process it later. Choose based on business correctness, user expectations, and recovery behavior.
+
+## 59. Synchronous Service Communication Flow
+
+Orders sends a request to Customer to validate information. Orders waits, then proceeds or rejects the request based on the reply. The control flow is familiar, but Orders now depends on Customer being available and fast enough. The Stripe course example illustrates payment interactions where the user flow needs an immediate result.
+
+## 60. When Synchronous Communication Fits
+
+Use it when the user cannot proceed until a dependency responds, when an invariant needs an immediate check, or when saying “success” before confirmation would be incorrect. Inventory confirmation at checkout is the course example. Distinguish between getting an immediate answer and guaranteeing coordinated writes; the former does not automatically give you the latter.
+
+## 61. Cascading Failure in Synchronous Call Chains
+
+If Orders waits on a slow Inventory service, in-flight Orders requests can accumulate. Threads, connections, or queues fill, and otherwise unrelated Orders traffic may suffer. In a sequential chain, latency can accumulate across multiple calls, and every required dependency is another way the request can fail. Keep the critical path short and bound the waiting time.
+
+## 62. Circuit Breaker and Graceful Degradation
+
+A circuit breaker can stop sending traffic to a dependency that is repeatedly failing. The caller can reject quickly or return a fallback instead of waiting for each call to time out. The Netflix/Hystrix example uses cached preferences or defaults when the preference dependency is unavailable. A fallback is appropriate only if it preserves the business promise: default recommendations are not the same as pretending an inventory reservation succeeded.
+
+## 63. Timeout Design for Synchronous Calls
+
+Too short a timeout rejects ordinary latency variation. Too long a timeout lets one slow dependency consume caller resources and use up the user's response budget. Set deadlines per operation using observed latency and business criticality. Make any retries fit within the same overall budget, and check whether a retry could repeat a write whose first outcome is unknown.
+
+## 64. Asynchronous Event Communication Flow
+
+A service publishes an event or sends a message to a broker. Interested consumers process it independently. The producer is not waiting for all consumers to finish; however, it still needs to handle whether its publication succeeded. The benefit is decoupling producer progress from consumer availability, not removing every dependency from the system.
+
+## 65. Temporal Decoupling and Backlog Absorption
+
+With durable messaging, work can wait while a consumer is temporarily offline. The Uber completed-trip example shows one event feeding billing, analytics, and ratings independently. A delay in one consumer need not stop the others. The trade-off is that the system must retain the work, detect the growing backlog, and catch up after recovery.
+
+## 66. Ordering Problems in Asynchronous Systems
+
+`OrderUpdated` can be processed before `OrderCreated`, depending on how messages are routed and consumed. A stale update could overwrite newer state if the consumer blindly applies arrivals. Decide whether the consumer should buffer, reject, reconcile, or use another strategy when an expected predecessor is missing. Do not assume a universal ordering guarantee.
+
+## 67. Event Metadata for Ordering and Correctness
+
+- **Timestamp:** Helps understand when an event was produced; do not assume it alone proves the correct business order.
+- **Version:** Helps determine whether a change is older or newer for a specific entity.
+- **Message identity:** Helps detect repeated delivery so one logical event need not cause two business effects.
+
+Metadata is useful only when the consumer knows what to do with stale, duplicate, or missing transitions.
+
+## 68. Asynchronous Error Handling Is Delayed
+
+A user request can succeed while downstream processing fails minutes later. A consumer may repeatedly reject one message, or it may stop entirely. Monitor both processing failures and whether work is progressing. Define the recovery path: retry, replay, send to a dead-letter or equivalent path, compensate, or ask an operator to intervene. Choose according to the business effect.
+
+## 69. Synchronous vs Asynchronous Decision Framework
+
+| Question | Synchronous tends to fit when... | Asynchronous tends to fit when... |
+| --- | --- | --- |
+| Is the result needed now? | The caller cannot proceed correctly without it. | The producer can continue without the final result. |
+| Can the consumer be unavailable? | The operation cannot complete without it or must fail safely. | Durable work can wait until recovery. |
+| Can state lag? | The current decision needs immediate confirmation. | A temporary difference in state is acceptable. |
+| How does failure surface? | Through a response, timeout, or unknown outcome. | Through lag, retries, processing errors, or reconciliation. |
+
+## 70. Immediate Consistency vs Eventual Consistency
+
+Define what must be visible before reporting success and what can update afterward. Checkout may need confirmation before acceptance, while search results, emails, or analytics can lag. Eventual consistency is a deliberate business contract about temporary disagreement, not permission to silently lose updates. Explain who sees the lag and what recovery is expected.
+
+## 71. Mixing Synchronous and Asynchronous Communication
+
+In the Shopify checkout course example, inventory is checked synchronously because it affects the immediate result. Confirmation email and analytics are deferred because their completion does not determine whether checkout is accepted. Mixing styles keeps only necessary dependencies on the user path and allows secondary work to retry independently.
+
+## 72. Protocol Choices for Service Communication
+
+- **REST over HTTP:** Common request/response option with broadly familiar tooling.
+- **gRPC:** Useful when typed contracts and performance needs justify additional tooling and code generation.
+- **RabbitMQ, Apache Kafka, AWS SQS:** Messaging options named in the course. Compare throughput, delivery and ordering needs, and operational effort.
+
+Choose the interaction semantics first. A protocol or broker does not decide the workflow's consistency and recovery policies for you.
+
+## 73. Service Mesh Mental Model
+
+A mesh can apply service-to-service routing, retries, circuit breaking, load balancing, and telemetry through an infrastructure layer rather than bespoke code in each application. Lyft's Envoy example illustrates proxy-mediated communication, including sidecars. The mesh manages common traffic behavior; the application still owns decisions such as whether retrying a business operation is safe.
+
+## 74. When a Service Mesh Starts to Make Sense
+
+Start with direct communication and the platform's existing capabilities. Add a mesh when many services repeatedly need the same routing, resilience, security, or telemetry policies and the organization can maintain the extra infrastructure. Do not add it merely because the system has more than one service.
+
+## 75. Communication Anti-Patterns
+
+Avoid long synchronous call chains, unbounded retries, and treating a timeout as proof no write occurred. Avoid messaging with no monitoring for lag or consumer failures. Do not assume arrival order is business order. Do not keep secondary work synchronous just because it was a local function in the monolith, and do not add a mesh before identifying the repeated problem it solves.
+
+## 76. Service Communication Failure Scenarios
+
+| Scenario | Expected design response |
+| --- | --- |
+| Required dependency unavailable | Bound the wait; fail fast or degrade only when safe. |
+| Dependency is slow, not fully down | Track latency; use a deadline and fallback policy rather than relying only on health checks. |
+| Asynchronous consumer unavailable | Retain work, alert on lag or age, and plan catch-up. |
+| Events processed out of order | Use business versions or other ordering and reconciliation rules to protect state. |
+
+## 77. Service Communication Monitoring Checklist
+
+- Dependency latency by operation, timeout counts and rates, and failure rates.
+- Circuit-breaker state, fallback frequency, retry volume, and retry success.
+- Broker backlog or queue depth, consumer lag, and age of unprocessed work.
+- Processing errors, dead-letter or equivalent paths, and stale-event rejections.
+- Traces or correlation IDs to follow the user request and subsequent business events.
+
+## 78. Guided Worksheet: Choose Communication Style
+
+For each interaction, record: immediate answer required, acceptable consistency lag, whether the dependency can be offline, behavior on timeout or failed processing, duplicate and ordering strategy, and user-visible result. If you cannot explain what happens during an outage, you have not finished choosing the interaction model.
+
+## 79. Mini Case Study: Checkout Critical Path vs Secondary Work
+
+A customer clicks **Place order**. If the order cannot be accepted without available stock, the inventory result belongs on the critical path. Sending the receipt and recording analytics do not have to block that result. Explain both failures separately: an unconfirmed inventory decision can block acceptance; a delayed email can be retried after acceptance.
+
+## 80. Service Communication Interview Questions
+
+Why is a remote call different from a local method call? When would you prefer messaging to a direct REST or gRPC call? What does a circuit breaker do that a timeout does not? Why are timeouts workload-specific? How do out-of-order events cause incorrect state? How do you detect delayed failures? What repeated problem justifies a mesh?
+
+---
+
+## 81. API Gateway Mental Model
+
+Think of a gateway as a receptionist: clients use one stable front door instead of learning where each backend service runs. It can move repeated authentication, routing, and aggregation out of mobile and web clients. That benefit comes with a responsibility: the gateway sits in front of otherwise healthy services and can make them unreachable if it fails.
+
+## 82. Complete API Gateway Architecture
+
+A client calls a stable API route. The gateway can validate credentials, apply rate limits, and route through discovery-aware infrastructure. It may call multiple backends and combine the results or translate external REST to internal gRPC. Logs, metrics, and traces track the path. Deploy for redundancy and capacity so one logical entry point does not become one fragile instance.
+
+## 83. Gateway Request Routing
+
+An external route such as `POST /checkout` can stay stable even as internal hostnames, versions, and instances change. The gateway maps it to the logical Orders capability. Route configuration is part of production correctness: a stale or mismatched route can break traffic even when both the gateway and backend processes are running.
+
+## 84. Request Aggregation at the API Gateway
+
+A mobile screen may need catalog, preferences, recommendations, and history. Rather than making the app know each service, the gateway can fetch and combine the results. The Netflix course example illustrates this. Aggregation saves client round trips, but a response can still be held up by the slowest required backend. Decide which data is mandatory and which can be omitted on failure.
+
+## 85. Centralized Authentication and User Context
+
+A gateway can validate tokens and enforce common access rules, then pass trusted identity context downstream. Spotify's OAuth example illustrates this pattern. Business-specific permissions should still be enforced where the service understands the resource and its rules. Downstream services should not blindly trust client-supplied identity headers.
+
+## 86. Gateway Rate Limiting and Throttling
+
+A gateway can enforce consistent traffic limits for users, API keys, tiers, or regions. This protects backend capacity and avoids incompatible policy implementations across services. The course does not prescribe an algorithm, quota, or shared-counter strategy. Base the policy on the resource you are protecting and how legitimate clients should be treated when the limit is reached.
+
+## 87. Gateway Observability
+
+Gateway telemetry can show route usage, error rates, request volume, and client-facing latency. The Stripe course example illustrates API analytics at the gateway. Use traces to connect this view to downstream processing: knowing that `/checkout` was slow does not tell you whether Orders, Inventory, or routing caused the delay.
+
+## 88. Protocol Translation
+
+A gateway may accept external REST requests and translate them into internal gRPC calls. This lets clients use a stable interface while internal protocols evolve. Translation must preserve request semantics, response fields, and the meaning of errors. Test those mappings and make failures observable.
+
+## 89. Gateway Single-Point-of-Failure Risk
+
+When every client request passes through the gateway, its outage can hide all backends from clients. Use redundancy, failover, and capacity planning appropriate to that role. One logical front door should not mean one process or a single unprotected capacity pool.
+
+## 90. Gateway Performance Bottleneck Risk
+
+Every extra operation at the gateway can affect many routes. Expensive response composition, too much fan-out, ineffective caching for suitable read traffic, or misplaced business logic can turn it into a bottleneck. Keep business workflows with their owners. Measure latency at the gateway and at each required backend rather than treating all time spent on the route as gateway processing.
+
+## 91. Gateway Configuration Complexity
+
+Route mappings, discovery integration, authorization, quotas, and fallbacks grow with the API surface. Manual edits become difficult to coordinate across deployments. The Uber course example illustrates generating gateway configuration from service-registry metadata. The practical lesson is to validate and automate configuration as risk grows, without assuming everyone needs the same mechanism.
+
+## 92. When an API Gateway Earns Its Complexity
+
+It is useful when several client types need a common API, composite views need frequent backend aggregation, or shared security and traffic policies remove meaningful duplication. It is also useful when clients should not track internal topology. The gateway must provide enough value to justify its own availability, latency, and support requirements.
+
+## 93. When an API Gateway May Be Premature
+
+With a small, stable backend footprint and simple clients, an extra entry layer may add configuration and outages without removing much complexity. The course's “fewer than roughly five services” example is illustrative. A small system can still need a gateway for a real policy requirement, and a larger service count alone does not justify one.
+
+## 94. Gateway Implementation Choices in the Lecture
+
+The course names **Kong** and **Ambassador** as open-source examples, and **AWS API Gateway** and **Azure API Management** as managed examples. Compare how much control the team needs, how each option fits the existing platform, and who will operate it. The handout does not provide a current feature, pricing, or capacity comparison.
+
+## 95. Gateway Evolution Strategy
+
+Start with routing and shared authentication. Add aggregation for an identified client problem, translation for an actual protocol requirement, and advanced analytics for a concrete operational need. Resist making the gateway a second business-logic layer. Every added responsibility makes a change or outage at the gateway affect more of the system.
+
+## 96. API Gateway Failure-Scenario Worksheet
+
+1. **Gateway outage:** Which client functionality becomes unreachable? What keeps traffic available after one instance fails?
+2. **Slow aggregation dependency:** Which backend result is required? What can be omitted or returned partially?
+3. **Stale routes:** How does the gateway learn about moved, scaled, or unhealthy backends?
+4. **Authentication misconfiguration:** How do you detect valid callers being blocked or unauthorized requests passing through?
+
+## 97. API Gateway Design Review Questions
+
+Which client complexity disappears? Which policies belong centrally, and which must stay with each service? How many backend calls can one route initiate? What is its timeout or partial-response policy? How are configuration, discovery, scaling, and failover handled? Which latency, error, saturation, or routing signals show that the gateway itself is the bottleneck?
+
+---
+
+## 98. Service Discovery Mental Model
+
+Discovery answers: **Where can I reach a healthy instance of the service I need right now?** Orders should depend on a stable logical name such as `inventory`, not a particular container address. The mechanism should absorb instance churn without requiring callers to change configuration on every restart. Ideally, ordinary application code does not manage individual addresses at all.
+
+## 99. Why Static Service Endpoints Fail
+
+Containers can restart at new addresses, move between hosts, and scale from one replica to many. An IP copied into application configuration becomes stale. Stable names and dynamic routing let infrastructure change instance placement while callers continue using the same logical dependency.
+
+## 100. Service Registry Architecture
+
+A registry records currently known service instances, including their locations and relevant health state. Instances register or are registered by infrastructure. Callers or routing components look up eligible targets. Lifecycle and health updates remove or exclude instances that disappear or cannot serve. Registry availability and freshness are both part of routing correctness.
+
+## 101. Registration and Health Updates
+
+Registration answers **“Does this instance exist and where is it?”** Health answers **“Should it receive traffic now?”** They are different questions. The HashiCorp course example combines registration and health checking. The lecture does not specify an exact heartbeat mechanism, health-check interval, or removal policy.
+
+## 102. Registry Availability and Replicated Discovery State
+
+The Netflix Eureka example illustrates replicated discovery information and eventual consistency between registry peers. Multiple peers can improve availability after one registry node fails, but peers can temporarily disagree about recent instance changes. An available answer is not necessarily a fresh answer. Decide how callers behave when only cached or older data is available.
+
+## 103. DNS-Based Service Discovery
+
+DNS provides a stable name that resolves to a service endpoint or instance addresses, depending on platform setup. Kubernetes Service DNS illustrates allowing pods to use logical names rather than hardcoded addresses. DNS is attractive when simple naming and platform routing are enough. DNS by itself does not specify backend health filtering, cache freshness, or failover behavior.
+
+## 104. Client-Side vs Server-Side Service Discovery
+
+| Model | Who chooses the target? | Main trade-off |
+| --- | --- | --- |
+| Client-side | The application or its local proxy | More control near the caller, more discovery-aware infrastructure there |
+| Server-side | A known shared load balancer or routing endpoint | Simpler application code, more reliance on shared routing infrastructure |
+
+A registry or DNS mechanism can supply naming or candidate information. The client-side/server-side distinction is about **where instance selection happens**, not which registry product is used.
+
+## 105. Client-Side Discovery Trade-Offs
+
+The caller can choose instances based on its own failover or routing rules. Different languages may need compatible client libraries. A local proxy can make the policy more consistent without requiring every application to implement it. The Airbnb SmartStack example illustrates this proxy model. The gain is control; the cost is more caller-side or node-local infrastructure.
+
+## 106. Server-Side Discovery Trade-Offs
+
+The caller sends traffic to a stable endpoint and does not need direct registry awareness. The routing layer uses target registration and health information to choose a backend. AWS Application Load Balancer is the course example. This keeps application code simpler, but load-balancer availability, configuration, and health policy now affect the entire dependency path.
+
+## 107. Health Checking Must Test Useful Functionality
+
+An instance can answer TCP connections and still be unable to serve useful requests. It might be unable to reach its database, be too slow, or fail to process queues. Distinguish **being alive** from **being ready to receive a particular kind of work**. The Shopify course example mentions database, external API, and queue health. Choose checks that reflect real usefulness rather than failing an entire service over every optional dependency.
+
+## 108. Load Balancing Integrated With Discovery
+
+Discovery supplies candidates; load balancing selects among them. When signals exist, selection can consider capacity, current load, latency, or locality rather than selecting blindly. “Healthy” does not mean “equally suitable.” An instance may pass a basic check while carrying much more load than its peers. The course does not prescribe a specific scoring algorithm.
+
+## 109. Circuit-Breaker Feedback Into Discovery
+
+Real traffic can reveal failures that static health checks miss. Routing infrastructure may temporarily avoid an instance that repeatedly fails real requests, giving it time to recover. This differs from removing a service permanently. The design should avoid overreacting to transient noise, and the lecture does not prescribe a specific threshold.
+
+## 110. Service Discovery Security
+
+If an unauthorized endpoint can register as `payment-service`, discovery can route sensitive requests to the wrong destination. Protect both sides of the exchange: verify who can register or update records, and verify the selected endpoint's identity before trusting it with requests. Identity and certificate management can support this, but the exact protocol is a design choice.
+
+## 111. Choosing a Discovery Approach
+
+Prefer the platform's available mechanism when it meets health, routing, and trust needs. DNS-backed naming is attractive for straightforward environments. Dedicated registries provide richer data but create more infrastructure to operate. Choose client-side selection for required local control, or server-side selection for simpler callers and centralized policy.
+
+## 112. Start With Orchestration-Platform Defaults
+
+For a Kubernetes-style environment, begin with stable Service naming and platform-managed routing rather than immediately adding a dedicated registry or mesh. Identify a specific gap, such as advanced routing, service identity, or cross-service telemetry, before adding another layer. The default is a starting point, not a requirement if it cannot meet the workload.
+
+## 113. Service Mesh as an Advanced Discovery and Routing Layer
+
+A mesh such as Istio can combine discovery-aware routing, load balancing, common retry policies, and identity controls. It may reduce repeated application code across many teams. It also adds an infrastructure layer with its own deployment, configuration, and diagnosis needs. Use it when those benefits address recurring problems.
+
+## 114. Complete End-to-End Service Discovery Flow
+
+1. A service instance starts and becomes known to the platform, registry, or load balancer.
+2. Its address is associated with the service's logical identity.
+3. Health information determines eligibility for traffic.
+4. A caller sends to that logical service name or its routing endpoint.
+5. The client, local proxy, or shared load balancer selects a target.
+6. Capacity, latency, locality, and runtime failure signals may influence selection.
+7. Scaling, restarts, and moves update the mapping without requiring application redeployment just to change addresses.
+
+## 115. Service Discovery Failure Scenarios
+
+| Failure | What happens |
+| --- | --- |
+| Stale instance | Traffic goes to a disappeared address until it becomes ineligible. |
+| False healthy | The instance accepts connections but cannot perform the required work. |
+| Registry unavailable | Fresh discovery cannot be obtained; cached or replicated information may or may not be usable. |
+| Unauthorized registration | Traffic can be directed to an untrusted endpoint. |
+| Overloaded but healthy instance | Basic checks pass while performance suffers; better selection signals may help. |
+
+## 116. Service Discovery Monitoring Considerations
+
+Track eligible and ineligible instance counts, registration churn, health failures, recovery time, lookup latency and errors, and connection failures after discovery. Monitor load imbalance, stale state when observable, routing to overloaded or distant targets, and unauthorized registration or identity failures. Use these signals to distinguish discovery problems from application failures.
+
+---
+
+## 117. Section-Wide Cost and Scalability Considerations
+
+A monolith may over-provision unrelated capabilities but can be cheaper to deploy and operate. Microservices can scale selectively but multiply processes, connections, health checks, telemetry, and infrastructure dependencies. Long synchronous chains spend the user latency budget. Queues absorb outages only within retention and capacity limits. Gateways save client calls while adding shared load, and discovery must keep up with instance churn. Optimize **total system cost**, not just the cost or speed of one component.
+
+## 118. Security and Correctness Implications
+
+- Service owners control who reads or modifies data through their contracts.
+- Centralized gateway authentication can remove duplication, but policy errors can affect many routes.
+- Registration trust and endpoint identity protect discovery from sending traffic to the wrong service.
+- A timed-out synchronous write can have an unknown result; retries must account for that.
+- Asynchronous handlers need clear behavior for duplicates, late events, and out-of-order processing.
+- The course identifies these decisions without requiring one universal security or consistency mechanism.
+
+## 119. Complete End-to-End Microservices Request and Event Flow
+
+1. A client sends `POST /checkout` to the stable external API.
+2. The gateway authenticates the caller, applies shared policy, and routes to Orders.
+3. Discovery and load balancing identify an eligible Orders instance.
+4. Orders handles its own business rules and data. It does not read Inventory's private tables.
+5. If checkout needs stock confirmation, Orders makes a bounded synchronous request through Inventory's contract. If that request times out, Orders follows a policy for an unconfirmed or unknown outcome rather than guessing.
+6. Once checkout is accepted, an event can trigger email and analytics independently. Those consumers can use discovery for their own dependencies.
+7. Traces and correlation connect the gateway request to service calls and downstream event processing. A delayed analytics consumer should be visible without making successful checkout appear to have failed.
+
+## 120. Design Review Questions for the Complete Architecture
+
+Why is the capability a service instead of a module? Who owns it and what data is private? Which dependencies are mandatory on the user path? Where can state lag? What happens on timeout, duplicate processing, gateway outage, or stale discovery? Can operators trace the workflow? Which component could be removed if the system turned out to be simpler than expected?
+
+## 121. Guided Worksheet: Monolith-to-Microservices Roadmap
+
+1. Baseline deployment, ownership, and scaling problems.
+2. Identify capabilities without committing to boundaries.
+3. Map data, transactions, teams, change rates, and load.
+4. Select one extraction with the strongest evidence and the lowest added coordination.
+5. Move traffic only when operational prerequisites are ready. Compare the result against the original baseline before extracting more.
+
+## 122. Guided Worksheet: Service Boundary Design
+
+For a proposed service, list its owner, business rules, data, atomic operations, public APIs or events, upstream callers, and downstream dependencies. Test it against four changes: a storage migration, double the traffic, an independent deployment, and a service outage. If every neighbor must change or fail with it, revisit the boundary.
+
+## 123. Guided Worksheet: Communication Design
+
+Label every service-to-service arrow. For example:
+
+| Interaction | Style and reason | Failure and correctness notes |
+| --- | --- | --- |
+| Orders → Inventory | Sync if stock confirmation determines acceptance | Bound the wait; define unknown-outcome handling; do not report unconfirmed success |
+| Orders → Email | Async because delivery can follow acceptance | Monitor lag and failures; make repeat handling safe |
+| Orders → Analytics | Async because reporting may lag | Track processing age and define retry or replay behavior |
+
+Repeat this exercise for every dependency, including how the user experiences failure and what consistency can be promised.
+
+## 124. Guided Worksheet: Gateway and Discovery Design
+
+**Gateway:** Which concerns are centralized? Which routes aggregate data? What authentication and rate limits apply? How are route changes validated, and what happens during an outage?
+
+**Discovery:** How does a name resolve? Who selects an instance? Which health signal takes a target out of rotation? How do you trust registrations and endpoints?
+
+**Operations:** Which metrics distinguish gateway saturation, stale registry state, and traffic routed to an unhealthy or overloaded target?
+
+## 125. Interview Questions
+
+1. **When choose a monolith?** When domain uncertainty and fast local delivery outweigh the need for independent releases and scale.
+2. **What is a distributed monolith?** Network-separated code that still changes, deploys, or fails together.
+3. **How do bounded contexts help?** They let related business concepts keep a coherent local meaning rather than sharing one universal model.
+4. **Why own data?** To allow internal changes and enforce rules without direct external schema dependencies.
+5. **How do transactions affect decomposition?** Work that must commit together is a strong candidate to stay inside one boundary.
+6. **Sync or async?** Sync for a required answer now; async when processing can happen later and lag is acceptable.
+7. **Timeout vs circuit breaker?** A timeout bounds one wait; a breaker avoids repeatedly sending calls to a failing dependency.
+8. **Gateway value and risk?** Simpler clients and shared policy, but a central availability, security, configuration, and latency dependency.
+9. **What does aggregation change?** Fewer client calls, more gateway fan-out and dependency handling.
+10. **Why does discovery matter?** Container locations and eligibility change; hardcoded endpoints become stale.
+11. **Client-side vs server-side discovery?** Selection happens near the caller or inside shared routing infrastructure, respectively.
+12. **Why is an open port insufficient?** A process can accept traffic without being able to serve meaningful work.
+13. **When add a mesh?** When repeated internal traffic policies justify an extra layer that the organization can operate.
+
+## 126. Self-Test: Architecture Reasoning
+
+1. Eight people build a rapidly changing product with moderate traffic. Where should they start?
+2. Two services share tables and must deploy together. What does this suggest?
+3. Inventory has to confirm stock before checkout succeeds. What style fits?
+4. Analytics can run minutes later. What style fits?
+5. A mobile screen requires five capabilities. Which gateway feature can help?
+6. Container IPs change on every restart. What replaces hardcoded addresses?
+7. A process accepts TCP connections but cannot reach a required database. Is a port check sufficient?
+8. One capability receives far more traffic than its peers. Which microservices advantage applies?
+
+## 127. Self-Test Answers and Reasoning
+
+1. **A modular monolith.** It lets a small team learn a changing domain without fixing network contracts too early.
+2. **A distributed-monolith smell.** Process separation has not produced data or deployment independence.
+3. **Synchronous communication.** The current decision needs the result before reporting success.
+4. **Asynchronous messaging.** The work can finish later and does not need to block the producer.
+5. **Request aggregation.** One client call can combine multiple backend responses.
+6. **Service discovery.** A stable logical name maps to eligible current targets.
+7. **No.** The service is alive at the connection level, but not ready to fulfill that request.
+8. **Independent scaling.** Only the busy capability needs extra capacity if the boundary is otherwise justified.
+
+## 128. Frequently Asked Questions
+
+- **Does every system need a gateway?** No. A small, simple client-facing API may not benefit from another layer.
+- **Does every service need a different stack?** No. Technology choice is a benefit when justified, not a goal.
+- **Can services share data?** Yes, through explicit API or event contracts. Direct cross-service access to internal tables undermines independence.
+- **Is asynchronous always more resilient?** No. Consumer outages need not block the producer, but backlog, ordering, and delayed failure still need management.
+- **Is a mesh required?** No. Add it when repeated communication requirements justify it.
+- **Is DNS enough?** Sometimes. It can be sufficient when platform health and routing meet the application's needs.
+
+## 129. Myth Versus Reality
+
+- **Microservices automatically improve scalability.** They enable selective scaling, but add network and operational cost.
+- **Monoliths are obsolete.** They remain useful whenever locality is the better trade.
+- **One business noun equals one service.** Transactions, data use, teams, and change patterns decide the boundary.
+- **Microservices should use REST everywhere.** Choose communication by timing, correctness, and failure requirements.
+- **A gateway is just a router.** It can aggregate, enforce policy, translate, and observe traffic; each responsibility adds risk.
+- **Discovery only returns IP addresses.** It also raises questions about eligibility, freshness, failover, selection, and trust.
+- **More infrastructure means more maturity.** Maturity is being able to justify and operate the infrastructure you actually need.
+
+## 130. Quick Revision Sheet
+
+| Decision | Rule to remember |
+| --- | --- |
+| Architecture | Start with the simplest deployment model that solves the real problem. |
+| Boundary | Business capability, owned data, coherent transactions, clear team owner. |
+| Communication | Sync for required answers now; async for work that can wait. |
+| Resilience | Bound waits, avoid retry amplification, and use safe fallbacks. |
+| Gateway | Add shared client-facing responsibilities only when their value exceeds the critical-path cost. |
+| Discovery | Use stable identities and health-aware routing instead of hardcoded instance addresses. |
+
+## 131. Top Points to Remember
+
+1. Evolve from observed constraints, not architecture fashion.
+2. Measure independence, not service count.
+3. Follow business capabilities and bounded contexts.
+4. Keep private data under the owning service's control.
+5. Keep atomic operations together where practical; separate work that may converge later.
+6. Design for ambiguous network outcomes, timeouts, and partial failures.
+7. Combine synchronous and asynchronous communication deliberately.
+8. Keep gateways fast, available, observable, and lean.
+9. Discover healthy instances, not merely known addresses.
+10. Clear ownership, health checks, monitoring, and automation make distribution operable.
+11. Course examples illustrate principles; they do not establish current company internals.
+12. The architecture should make the next business change easier, not harder.
+
+## 132. Final Architect Checklist
+
+- [ ] The architecture choice addresses a named deployment, scale, ownership, or failure problem.
+- [ ] Each service owns a meaningful capability, data, and supported contracts.
+- [ ] Common workflows avoid unnecessary synchronous chatter.
+- [ ] Atomic operations stay within coherent boundaries where practical.
+- [ ] Every synchronous dependency has a deadline and failure policy.
+- [ ] Every asynchronous flow addresses duplicates, ordering, lag, monitoring, and recovery.
+- [ ] The gateway has redundancy, capacity, and validated configuration without unnecessary business logic.
+- [ ] Discovery is dynamic, health-aware, and trusted.
+- [ ] Operators can trace a user request or business event across services and messaging.
+- [ ] The design can merge, split, or remove components as evidence changes.
+- [ ] The independence gained is worth the additional operational cost.
+
+## 133. Section Conclusion
+
+A monolith keeps much of the communication, release coordination, and debugging local. Microservices give up some of that locality so teams can own, deploy, scale, and evolve capabilities independently. The trade works only when service boundaries are coherent, data stays owner-controlled, communication fits the workflow, the gateway stays reliable, and discovery routes to trustworthy healthy instances.
+
+**Final takeaway:** Start simple. Extract a capability when real evidence shows it needs independence. Then design how the new boundary behaves when its network, instances, or downstream consumers fail.
+
+> **Revision structure:** All 133 topics retain their original order. Definitions are paired with decision rules, failure examples, and worksheets so you can revise both what each concept means and how to apply it in a design review.
