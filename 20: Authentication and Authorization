@@ -1,0 +1,763 @@
+# Section 20: Authentication and Authorization
+## Detailed GitHub Revision Notes | MFA, Sessions, JWT, OAuth 2.0, OIDC, RBAC, and ABAC
+
+Imagine you sign in to a banking app, view your balance, and then attempt a high-value transfer. Your login proves an identity, your session or token remembers it, and the transfer still requires a separate permission decision. The system may also ask for stronger evidence before authorizing that action.
+
+These notes follow all 112 topics in the supplied handout. Company and product references are course examples, not claims about current implementations or policies. Exact lifetimes, risk thresholds, and recovery procedures depend on the system's threat model.
+
+---
+
+## 1. Section Purpose and How to Use the Handout
+
+Study this section in five layers: **prove identity → remember login → validate credentials → delegate access → enforce permissions**. For each layer, ask what is trusted, where state lives, what can fail, and how the system recovers. Then trace a full request. Understanding the handoffs is more useful than memorizing the acronyms individually.
+
+## 2. Section Map: From Identity Proof to Protected Access
+
+| Layer | Question | Example mechanisms |
+| --- | --- | --- |
+| Authentication | Who is making the request, and what proves it? | Password, MFA, hardware key, risk-based challenge |
+| Login persistence | How is the authenticated state remembered? | Server-side session, signed token, hybrid |
+| Credential validation | Is this credential valid for this request? | Cookie configuration, JWT signature, expiry, issuer, audience |
+| Delegation and identity federation | What can a client access on someone's behalf, and how does it learn identity when needed? | OAuth 2.0, authorization code, PKCE, OpenID Connect |
+| Authorization | Can this principal take this action on this resource now? | RBAC, ABAC, resource permissions, policy engines |
+
+Not every application needs OAuth. It is relevant when the architecture needs delegation or uses an identity flow built on it.
+
+## 3. Learning Outcomes
+
+By the end, you should be able to:
+
+- Compare password-only authentication, MFA methods, risk-based step-up, and passwordless options.
+- Trace a session login and a token login, including logout, revocation, and distributed failures.
+- Explain JWT structure, claims, validation, key management, refresh, and negative testing.
+- Trace OAuth authorization code, PKCE, scopes, state, redirects, client credentials, and OpenID Connect.
+- Design consistent permissions with RBAC, ABAC, policy engines, resource rules, and audit logs.
+
+## 4. Source Scope and Evidence Discipline
+
+The handout covers five lectures: **Authentication Methods & MFA**, **Session vs Token Authentication**, **JWT Deep Dive**, **OAuth 2.0 Complete Guide**, and **Authorization Patterns**. Google Authenticator, Duo, Redis, HS256, Google, Facebook, GitHub, Open Policy Agent, Google Drive, and the healthcare examples illustrate concepts. They do not establish current provider defaults, proprietary architectures, or universal security requirements.
+
+## 5. Authentication and Authorization Are Different Questions
+
+**Authentication:** “Are you the user or service you claim to be?”  
+**Authorization:** “May that identity perform this action on this resource under these conditions?”
+
+A teller can authenticate successfully and still be forbidden from approving a loan. A doctor can have a valid login and still be unable to open an unassigned patient's record. A file-sharing user can be signed in but denied access to a particular folder.
+
+Separate **identity proof**, **credential validation**, and **permission evaluation**. Passing one does not imply passing the next.
+
+## 6. Threat-Model-First Security Reasoning
+
+Do not evaluate a control only by how the happy path works. A strong factor can be undermined by weak recovery. A signed token can be stolen from a client. A valid token can be accepted by the wrong service if audience is ignored. A well-designed policy can be bypassed if one endpoint never calls it.
+
+Review the whole lifecycle: enrollment, storage, transport, validation, renewal, revocation, recovery, monitoring, and support. For each stage, name the credential, who controls it, and what happens if that assumption fails.
+
+## 7. Architect Mental Model: Five Decisions
+
+1. **Prove identity:** Choose appropriate evidence and assurance for the action.
+2. **Remember the login:** Decide which state lives on the server and which travels with the request.
+3. **Validate credentials:** Check cryptographic proof, validity, purpose, and handling.
+4. **Delegate when needed:** Limit access with the right OAuth flow, scopes, and redirect controls.
+5. **Enforce permissions:** Evaluate the real action and resource at the service boundary.
+
+A valid login at step 1 cannot compensate for missing resource checks at step 5.
+
+## 8. Complete High-Level Architecture
+
+A user authenticates, possibly with MFA or a risk-based challenge. The application creates a server-side session, issues tokens, or uses both. If an external provider is involved, the client uses OAuth delegation and adds OpenID Connect when it needs standardized identity.
+
+For each protected request, the service validates the credential, identifies the principal, and evaluates the requested action against resource policy. Design the operational paths too: recovery, logout, refresh, key rotation, provider failure, policy changes, cache invalidation, and audit.
+
+---
+
+## 9. Why Password-Only Authentication Fails
+
+A password proves knowledge of one reusable secret. If that secret is guessed, phished, or exposed by another service and reused, the attacker may have all the evidence the application requires. Stronger composition rules do not remove that single point of failure. For important access, consider independent evidence and a recovery path that preserves the intended assurance.
+
+## 10. Human Behavior and Credential Reuse
+
+People manage many accounts and often reuse passwords or make small variations. A breach outside your application can therefore affect your own login surface. Design for how people actually enroll, sign in, replace devices, and recover access. A control that users cannot operate reliably may produce lockouts or unsafe workarounds.
+
+## 11. The Password-Complexity Paradox
+
+A password can pass uppercase, number, and symbol checks while remaining predictable. The course's exaggerated complexity example illustrates the difference between checklist compliance and resistance to real threats. Adding rules indefinitely increases memorization and support friction without removing phishing or reuse. Evaluate whether stronger independent evidence addresses the actual weakness more directly.
+
+## 12. Multi-Factor Authentication Mental Model
+
+| Factor | What it proves | Example |
+| --- | --- | --- |
+| Something you know | Knowledge of a secret | Password or memorized PIN |
+| Something you have | Possession of an enrolled device or key | Authenticator device or hardware security key |
+| Something you are | A biometric match | Fingerprint or face verification |
+
+MFA uses evidence from distinct categories. A password and a second memorized PIN are both knowledge factors. In a device-backed login, a biometric may unlock use of a device credential; the remote service need not receive the fingerprint or face data.
+
+## 13. Factor Independence and Layered Security
+
+Ask whether compromising one factor also defeats the other. Password theft should not automatically provide control of the enrolled key or device. Also inspect alternate routes: if both factors can be replaced through the same weak help-desk process, that process determines the practical assurance of the account.
+
+Map each factor to its enrollment, loss, replacement, and revocation path.
+
+## 14. SMS Verification Codes
+
+SMS adds a possession check through a phone number. The user receives a one-time code and enters it after the first step. The course treats this as an improvement over password-only authentication but highlights SIM swapping, interception, network availability, and travel problems.
+
+Operationally, plan for telecom-provider failures, delayed messages, international number handling, and secure phone-number changes. SMS familiarity does not make the delivery channel trustworthy in every threat model.
+
+## 15. Authenticator Apps and Time-Based Codes
+
+An authenticator app such as Google Authenticator can generate time-based one-time codes locally after enrollment, without waiting for a text message. It works offline for code generation and avoids direct dependence on SMS delivery. However, it requires setup, protection of enrollment material, and a recovery plan when the device is lost.
+
+**Compare correctly:** Offline code generation removes a network dependency from the factor. It does not make a code-based flow phishing-resistant by itself.
+
+## 16. Biometric Authentication
+
+Fingerprint or face verification can make everyday authentication quick on supported devices. Unlike a password, the underlying physical trait cannot simply be changed after exposure. Treat biometric evidence and its enrollment as sensitive. Plan for unsupported devices, accessibility, sensor failures, and a fallback that does not quietly lower assurance.
+
+## 17. Push-Notification Authentication
+
+An enrolled device receives an **approve/deny** request, as in the Duo-style course example. This removes manual code transcription and can make MFA easier to adopt. It still depends on device enrollment and notification availability. The user must understand what they are approving, and a lost-device recovery flow must not be easier to abuse than the normal login.
+
+## 18. Hardware Security Keys
+
+A hardware key demonstrates possession through cryptographic proof. A properly deployed phishing-resistant key can avoid asking users to type a reusable secret or a code into a suspicious page. The course uses Google's employee hardware-key policy as an illustration of where stronger phishing protection can justify device logistics.
+
+Plan for lost keys, travel, compatible devices, backup enrollment, and recovery. The strongest factor is not useful if its routine fallback defeats it.
+
+## 19. MFA Methods Comparison
+
+| Method | Strength | Main trade-off |
+| --- | --- | --- |
+| SMS | Familiar and widely understandable | Telecom dependency, SIM-related risk, travel and coverage issues |
+| Authenticator app | Local, offline code generation | Setup and device recovery; codes can still be phished |
+| Biometrics | Low daily interaction friction | Device support, accessibility, sensitive evidence, limited reset options |
+| Push approval | Convenient approve/deny on an enrolled device | Notification delivery, misleading prompts, and device recovery |
+| Hardware key | Strong cryptographic possession proof | Physical-device compatibility, loss, and replacement logistics |
+
+## 20. User Experience vs. Security
+
+Choose the strongest practical method for the audience and action. Requiring a hardware key for all users may make sense for privileged enterprise access but be harder to adopt for a broad consumer audience. A biometric can reduce friction until the device lacks the sensor or the user cannot use it.
+
+Measure enrollment completion, recovery rates, and legitimate lockouts alongside protection. Good usability supports security when it keeps people on the intended path.
+
+## 21. Risk-Based Authentication
+
+A routine login from a familiar office might proceed normally; a login from an unusual country and time might require **step-up authentication**. Risk signals select how much evidence to ask for. They are not themselves proof that the user is legitimate or malicious.
+
+Define a workable challenge or recovery route for false positives such as travel. Do not permanently weaken the account merely because the user cannot complete one challenge.
+
+## 22. Implementation Complexity by Factor
+
+SMS adds telecom integrations and international-number support. Push adds enrollment, notifications, and replacement handling. Biometrics depend on device and platform capabilities. Hardware keys need compatible clients and a replacement process. Authenticator apps need enrollment, fallback, and user guidance.
+
+Estimate the full cost across browser, mobile, accessibility, support, recovery, and monitoring, not just the effort to build the login prompt.
+
+## 23. Social Engineering and Account Recovery
+
+If a help-desk interaction can disable MFA, that interaction is part of the authentication boundary. A convincing lost-phone story should not be enough on its own to remove a strong factor. Define acceptable recovery evidence, escalation, reviewer responsibilities, and audit records. Train support staff to follow the policy even when the request sounds urgent.
+
+## 24. Authentication Policy by Application Type
+
+- **Consumer:** Prioritize practical enrollment and low-friction routine use, with stronger checks when risk rises.
+- **Enterprise:** Consider stronger assurance for privileged users and applications with compliance requirements.
+- **Banking:** Separate routine balance viewing from high-value transactions that may require step-up.
+- **Social applications:** Adoption matters, but protect sensitive actions such as account recovery and factor changes.
+
+The right question is not “Which method wins?” It is “What assurance does this action need, and can this user realistically provide it?”
+
+## 25. Passwordless Authentication Direction
+
+Passwordless approaches reduce reliance on a memorized reusable secret by using device-backed possession and, where appropriate, biometric or other local confirmation. The course cites Microsoft, Google, and Apple as examples of industry coordination on passwordless standards.
+
+Migration still needs recovery, device replacement, interoperability, and legacy-client support. A passwordless login with a weak password-reset fallback does not remove the weakness you intended to address.
+
+## 26. Authentication Method Decision Framework
+
+1. Identify what is protected and the consequences of a mistaken approval.
+2. Identify the users, devices, connectivity, and accessibility constraints.
+3. Select factors that address the likely threats and fail independently where possible.
+4. Count provider, device, enrollment, and support dependencies.
+5. Design fallback and recovery that preserve the required level of assurance.
+6. Test legitimate loss and travel cases, not just successful enrollment.
+
+## 27. Authentication Failure and Recovery Playbook
+
+| Failure | What to define |
+| --- | --- |
+| No SMS service or notification delivery | Which enrolled alternative is available, and when must access wait? |
+| Lost phone or forgotten key | How is the account holder verified before replacement? |
+| Unsupported biometric hardware | Which approved factor works on that device? |
+| Legitimate traveler challenged | Which step-up route avoids an unnecessary lockout? |
+| Provider outage | Which workflows can continue safely without weakening proof? |
+
+Record enrollment, replacement, revocation, escalation, and audit behavior before launching the factor.
+
+## 28. Practical Scenario: High-Value Transaction
+
+A user signs in and views their balance. Later they attempt a high-value transfer. The system can ask for stronger or more recent proof, then independently ask whether the user may transfer from that account under the current rules. **Step-up increases identity assurance; it does not grant transaction permissions.**
+
+---
+
+## 29. Session vs. Token Authentication Mental Model
+
+- **Session:** The client carries a random reference. The server looks up and controls the authoritative login state.
+- **Self-contained token:** The client carries signed claims. A service can validate them without reading a central session record on every request.
+- **Main trade-off:** Sessions make centralized control and revocation easier. Self-contained tokens make distributed validation easier but introduce validity windows, key management, and client-storage concerns.
+
+## 30. Session-Based Authentication Lifecycle
+
+1. User completes authentication.
+2. Server generates an unpredictable session ID.
+3. Server stores session state associated with that ID.
+4. Browser receives the ID as a cookie.
+5. On later requests, the browser sends the cookie according to its rules.
+6. Server looks up the session and checks whether it is still valid.
+7. Authorization evaluates the requested action separately.
+
+The cookie contains the reference, not necessarily all the user's identity or permission data.
+
+## 31. Why Server-Side Control Is Attractive
+
+A central session store can expose active sessions, login times, and concurrent-session information. Deleting or invalidating a session can revoke it promptly, provided all validators observe that authoritative change. This can be a good fit for server-rendered applications and systems that need centralized session administration.
+
+## 32. Distributed Session Scaling Problem
+
+The user logs in through server A, which stores the session in its own memory. The load balancer sends the next request to server B. B receives the session ID but does not have its record. Authentication fails even though the user just logged in.
+
+The architecture must either keep requests attached to A or make state available to every eligible instance.
+
+## 33. Sticky Sessions vs. Shared Session Storage
+
+| Approach | How it works | Failure and trade-off |
+| --- | --- | --- |
+| Sticky sessions | Keep a user's requests on the instance holding their session | Simple initially, but instance loss or rerouting can lose access to the session |
+| Shared store | Any application instance can fetch the session from a shared store such as Redis | Flexible routing, but the store becomes critical infrastructure |
+
+Sticky routing changes where requests go. Shared storage changes where state lives.
+
+## 34. Shared Store Availability and Latency
+
+A shared lookup adds latency and load to protected requests. If Redis or an equivalent store is unavailable, healthy app servers may still be unable to authenticate users. Monitor lookup latency, errors, and store health. Define safe behavior when a session cannot be verified rather than treating an unavailable session record as valid.
+
+## 35. Token-Based Authentication Lifecycle
+
+After authentication, a trusted issuer creates a signed token containing appropriate claims. The client presents it on later requests. Each eligible service verifies the signature and required claims, then evaluates permissions. For routine self-contained validation, no central per-request session lookup is required.
+
+## 36. Stateless Validation and Horizontal Scaling
+
+Any service instance with the right verification material and policy can validate a suitable token. This can suit APIs used by web, mobile, and service clients. **Stateless validation is narrower than a stateless system:** key management, refresh state, user lifecycle, policies, and revocation still exist.
+
+## 37. Token Revocation Problem
+
+A service validating only signature and claims will not automatically learn that the user logged out or that the token was reported stolen. An already issued token can remain usable until expiry. Short lifetimes bound that window; a revocation list or other live status check can shorten it at the cost of additional state and coordination.
+
+Define what **logout** means: stop future renewal, invalidate current access immediately, or both.
+
+## 38. Short-Lived Access Tokens and Refresh
+
+An **access token** is used frequently to call APIs. A **refresh token** is used with the issuer to obtain a new access token, not as the ordinary API credential. This separation limits the lifetime of the frequently presented credential while keeping the user signed in.
+
+A stolen refresh token can extend access beyond one access-token window. Protect its storage, renewal, and revocation separately.
+
+## 39. Session Cookie Security
+
+| Setting | What it does | What it does not do |
+| --- | --- | --- |
+| `HttpOnly` | Prevents normal JavaScript from reading the cookie | Does not prevent injected script from acting through the page |
+| `Secure` | Restricts cookie transmission to HTTPS | Does not replace session validation |
+| `SameSite` | Controls when cookies are sent in cross-site contexts | Does not replace a deliberate CSRF design |
+
+A session ID is a sensitive credential. Keep server-side invalidation and cookie protections aligned.
+
+## 40. Token Storage and XSS
+
+`localStorage` persists across reloads and is accessible to scripts running in the origin. An XSS flaw can expose a token stored there. In-memory storage loses the credential on reload and reduces persistent exposure, but injected scripts can still act while the application is running.
+
+The choice affects both security and how the client restores login state. A signed token is not protected from misuse just because it cannot be modified.
+
+## 41. Browser Cross-Origin Differences
+
+Cookies are attached automatically according to browser rules. Bearer tokens are often explicitly added to an `Authorization` header. That changes which browser protections the application relies on. Configure CORS for the intended origins and credential behavior, but do not confuse it with authentication, authorization, or CSRF protection.
+
+## 42. Mobile and API-First Applications
+
+Native mobile apps commonly present tokens in API requests and can use platform-protected storage for sensitive credentials. A traditional same-site web app may need only a server-side session and cookie. A multi-client API can benefit from a consistent access credential without forcing every client to store it identically.
+
+## 43. Monitoring and Debugging
+
+Sessions provide a central view of login state. Self-contained tokens require service-level visibility into validation outcomes and refresh behavior. Record safe reasons such as expiry, invalid signature, or wrong audience. Do not log raw bearer tokens, refresh tokens, session IDs, or sensitive payloads to make troubleshooting easier.
+
+## 44. Performance Beyond Lookup vs. No Lookup
+
+Sessions add a state-store read. Tokens add request bytes and cryptographic verification. A token may be validated across several services, and revocation requirements may still trigger external access. Compare whole-system latency, bandwidth, renewal traffic, and recovery cost, not just a single validation benchmark.
+
+## 45. Session vs. Token Decision Framework
+
+- Choose **sessions** when centralized state, straightforward logout, and traditional web integration matter most.
+- Evaluate **self-contained tokens** when independent validation across services or client types provides real value.
+- Use **hybrid designs** when API validation should be local but renewal or browser login needs tighter control.
+- If immediate revocation is mandatory, make the revocation mechanism explicit before choosing a token lifetime.
+
+## 46. Hybrid Session-Token Architecture
+
+A hybrid can use short-lived access tokens for APIs and a protected refresh credential, potentially held in a secure cookie in a browser design. The API path validates access locally; the renewal path centralizes control. If a cookie is automatically attached to renewal requests, account for cross-site protections on that endpoint too.
+
+## 47. Session and Token Failure Scenarios
+
+| Failure | Impact | Design concern |
+| --- | --- | --- |
+| Sticky instance disappears | Local sessions may disappear with it | Routing and recovery behavior |
+| Shared session store fails | Protected requests may not be verifiable | Availability and safe failure |
+| Access token stolen | May remain usable until expiry or revocation | Exposure window and response |
+| Refresh path unavailable | Existing access may work until it expires | Renewal and reauthentication |
+| Rotation is uncoordinated | Services reject otherwise legitimate tokens | Verification-key rollout and monitoring |
+
+---
+
+## 48. JWT Mental Model
+
+A JWT can carry claims in a standardized, signed form that services validate locally. Think of it as a **security object**, not merely an encoded string. It needs a trusted issuer, expected algorithm, correct key, appropriate audience, relevant purpose, limited lifetime, and a storage and revocation strategy.
+
+## 49. JWT Anatomy: Header, Payload, and Signature
+
+| Part | Responsibility |
+| --- | --- |
+| Header | Carries metadata such as algorithm and token type |
+| Payload | Carries claims such as subject, expiry, and application context |
+| Signature | Protects the integrity of the signed header and payload |
+
+The signed compact form has three dot-separated segments: `header.payload.signature`. The header and payload use **Base64url encoding**, not encryption. Decoding shows what the token says; validation determines whether the service should trust it.
+
+## 50. JWT Header and Algorithm Selection
+
+`HS256` is the course's example of HMAC with SHA-256. The incoming `alg` field describes the token's claimed algorithm; it does not choose the verifier's policy. Configure the allowed algorithm and trusted key material independently of untrusted input.
+
+In a symmetric scheme such as HS256, a party holding the shared verification secret can also sign. That matters when several independent services would need the secret.
+
+## 51. JWT Claims: Identity, Time, and Permissions
+
+| Claim | Meaning |
+| --- | --- |
+| `sub` | Subject, often a user or service identifier |
+| `iat` | Time the token was issued |
+| `exp` | Time after which it must not be accepted |
+| `iss` | Issuer |
+| `aud` | Intended recipient or audience |
+| Custom roles or permissions | Application-specific context, subject to freshness and policy constraints |
+
+A signed role can describe what the issuer recorded when it minted the token. It does not automatically reflect a role removed afterward.
+
+## 52. JWT Lifetime Trade-Off
+
+Short expiry limits the period a stolen access token can be used, but increases renewal pressure. Long expiry reduces the frequency of renewal and increases exposure after theft or policy change. Pick lifetime according to API sensitivity and revocation needs rather than adopting a universal duration. Design refresh and recovery alongside expiration.
+
+## 53. Signature Verification and Integrity
+
+Verification checks that the protected content matches the signature under trusted key material and the expected algorithm. The result is evidence of integrity and issuance under that key. It is not proof that the caller is entitled to every action, that the token is confidential, or that an intercepted bearer token cannot be used.
+
+Reject credentials that fail validation before using their claims.
+
+## 54. Algorithm Confusion
+
+The course illustrates the risk of allowing client-supplied metadata to disable or change verification. An unsigned token or one using an unexpected algorithm must not be accepted just because its structure parses. The verifier must enforce server-side algorithm and key policy.
+
+**Revision distinction:** Parsing answers “Can I read it?” Verification answers “Can I trust that it was issued and not altered?”
+
+## 55. Signing-Key Compromise and Blast Radius
+
+A stolen user token typically affects the access represented by that credential. A compromised signing key can undermine trust across the services and users that depend on it. Protect key access, scope trust where possible, and plan emergency response. A signing key is not an ordinary application setting.
+
+## 56. JWT Size and Claim Minimization
+
+Every claim travels with each request that carries the token. Oversized claims increase bandwidth and can approach header limits. Extra fields also spread more information across clients and services. Include the claims needed for validation and stable identity context. Fetch large, sensitive, or rapidly changing permission data where it is actually evaluated.
+
+## 57. Signing-Key Rotation
+
+For planned rotation, issue new tokens with the new key and allow old tokens to remain verifiable during an intentional overlap where appropriate. Retire old verification material when the planned window ends. If a key is **compromised**, the system may need to stop trusting it sooner even if that disrupts active sessions.
+
+Do not use one rotation runbook for both routine maintenance and incident containment without considering the different goals.
+
+## 58. Refresh Pattern With JWT Access Tokens
+
+When a JWT access token expires, the client uses a protected refresh credential with the issuer. The issuer evaluates whether renewal is still permitted and returns a new access token if appropriate. APIs continue to verify access tokens independently.
+
+Test both parts of logout: whether the client can still refresh and whether an existing access token remains usable until expiry or a revocation check.
+
+## 59. Client-Side JWT Storage
+
+Browser persistent storage improves continuity but can expose bearer tokens to injected scripts. Memory reduces persistence, not all XSS impact. Native mobile apps can use platform-protected storage. In all clients, avoid accidental exposure through logs, diagnostics, and URLs.
+
+Signing protects against tampering. It does not make a stolen bearer credential unusable.
+
+## 60. JWT Across Microservices
+
+Each validating service needs compatible issuer, audience, algorithm, key, expiry, and purpose rules. Shared validation configuration and repeatable tests reduce drift. Do not let an API accept a token intended for another API just because the issuer and signature look familiar.
+
+Where authorization changes quickly, decide which facts must be checked against current policy instead of trusting old claims indefinitely.
+
+## 61. Claim Validation: Expiry, Issuer, Audience, and Purpose
+
+**Dry run:** Inventory receives a validly signed, unexpired token with audience set to Payments. Inventory must reject it if it is not an intended audience. A correct signature is necessary but not sufficient.
+
+Check the expected algorithm and signature, trusted issuer, target audience, required time constraints, and token purpose. For example, do not substitute an OpenID Connect ID token for an API access token.
+
+## 62. JWT Library and Configuration Risk
+
+Use a library whose verification path makes required checks explicit and easy to test. Understand its defaults: a method that decodes a payload is not a substitute for verification. Avoid hand-building signature and claim handling. Review whether all validating services reject the same invalid credentials under the same trust assumptions.
+
+## 63. JWT Security Testing
+
+| Test | Expected outcome |
+| --- | --- |
+| Valid token for the correct API | Accept identity context, then evaluate permissions |
+| Expired or malformed token | Reject |
+| Invalid signature or untrusted signing key | Reject |
+| Unsupported or unsigned algorithm | Reject |
+| Wrong issuer, audience, or purpose | Reject |
+| Modified claims | Reject if the signature no longer verifies |
+| Old or repeated credential | Apply expiry, revocation, and any specified replay controls |
+
+A normal bearer token may be reused legitimately until expiry. Do not assume JWT signing detects replay by itself.
+
+## 64. When JWT Fits and When Sessions Are Simpler
+
+JWT makes sense when signed self-contained claims enable useful independent validation. It may be unnecessary for a traditional web app with a straightforward server-side session and a strong immediate-revocation requirement. Choose based on distribution, control, and the operational cost of doing key management and validation well.
+
+---
+
+## 65. OAuth 2.0 Delegation Mental Model
+
+Suppose a scheduling app needs to read your calendar. It redirects you to the provider rather than collecting the provider password. After approval, it receives limited authority to call the calendar API. The core idea is **delegated access for a purpose**, not transfer of the user's credentials or ownership of the account.
+
+## 66. The Four OAuth Actors
+
+| Actor | Calendar example |
+| --- | --- |
+| Resource owner | The user who controls the calendar |
+| Client | The scheduling application requesting access |
+| Authorization server | The component that obtains authorization and issues tokens |
+| Resource server | The calendar API that hosts and protects the data |
+
+The authorization server and resource server may belong to the same organization, but they play different roles. The API still verifies the token's suitability and permissions for the resource.
+
+## 67. OAuth Authorization Code Flow
+
+1. The client starts an authorization request with its identity, requested scopes, and an approved redirect URI.
+2. The user interacts with the authorization server and approves or denies access.
+3. On success, the authorization server redirects back with a temporary authorization code.
+4. The client exchanges the code at the token endpoint using the controls appropriate for its client type, including PKCE where applicable.
+5. The client presents the resulting access token to the resource server.
+
+**The authorization code is not the access token.** It is used at the token endpoint, not to read the calendar.
+
+## 68. Why the Code Exchange Is Separate
+
+The browser redirect carries a temporary code rather than the final access token. A confidential web app can exchange the code through its backend, keeping the token out of the redirect. Public apps may perform their own token exchange with PKCE; they do not gain a trustworthy static secret just because they call a token endpoint.
+
+The distinction is **front-channel navigation vs. token exchange**, not “all OAuth clients must have a backend.”
+
+## 69. Scopes and Consent
+
+A scope expresses what delegated access the client requests, such as reading calendar entries instead of editing them. Ask for the minimum necessary access and explain it clearly. The API enforces the granted scope as part of its own authorization. A read scope does not automatically grant access to every record of that type.
+
+## 70. PKCE Mental Model
+
+**PKCE** means Proof Key for Code Exchange. A public client cannot reliably hide a permanent secret in a native app package or browser code. Instead, it creates a fresh **verifier** for the flow and sends a derived **challenge** with the authorization request.
+
+At exchange time, the authorization server checks that the original verifier matches the challenge. A code alone is not enough to complete that bound exchange.
+
+## 71. PKCE Step-by-Step
+
+1. Generate a fresh random verifier.
+2. Derive its challenge and include it in the authorization request.
+3. Keep the verifier associated with the initiating flow.
+4. Receive the authorization code after approval.
+5. Send the code and original verifier to the token endpoint.
+6. Authorization server verifies the relationship before issuing tokens.
+
+**Memory rule:** Challenge goes on the authorization request. Verifier proves the binding during the token exchange.
+
+## 72. OAuth Grant Types and Architecture Fit
+
+| Client or use case | Course direction |
+| --- | --- |
+| Web app with a confidential backend | Authorization code, with appropriate client authentication and PKCE as applicable |
+| Native app or SPA that cannot protect a static secret | Authorization code with PKCE |
+| Background service acting as itself | Client credentials |
+| Older browser pattern returning access tokens through the redirect | The course favors authorization code with PKCE over implicit flow |
+
+Select the flow by who is acting and what the client can safely protect.
+
+## 73. Client Credentials Flow
+
+A service authenticates with its own client identity and obtains a token for permitted machine-to-machine calls. A scheduled reporting job is an example. There is no end user granting access during that flow. Audit and authorize it as **service identity**, not as a human acting through an app.
+
+## 74. `state` and OAuth CSRF Defense
+
+The client generates an unpredictable `state`, associates it with the initiating flow, and checks that the returned value matches. This helps prevent accepting an authorization response that belongs to another flow.
+
+**Different jobs:** `state` correlates the return with the initiation. PKCE binds code redemption to the client instance that established the challenge. Neither alone proves the resource request is authorized.
+
+## 75. Redirect URI Validation
+
+The redirect determines where the authorization response goes. A production design permits only the intended registered return paths, with strict matching appropriate to the client type. Treat development, web, and mobile redirect configuration as security-sensitive. A convenient, loose redirect rule can undermine an otherwise sound flow.
+
+## 76. OAuth Tokens and Lifecycle Management
+
+The client calls the API with an access token. If refresh is supported, a refresh token can obtain new access without asking the user to repeat the whole flow. Define secure storage, expiry, renewal, rotation where used, provider revocation, and when the user must reauthorize.
+
+An OAuth access token need not be a JWT. Its format and how the resource server validates it depend on the design.
+
+## 77. OAuth Failures and Provider Unavailability
+
+Handle denied consent, interrupted redirects, failed code exchange, expired tokens, revoked scopes, and provider outages. A user who denies calendar permission should see the affected feature explained, not be shown as successfully connected. Avoid including credentials in error messages. Decide which local functions can continue while the provider is unavailable.
+
+## 78. Provider Differences
+
+Google, Facebook, and GitHub are course examples of providers with different registration, endpoints, scopes, and practical error behavior. Use standard libraries for common protocol mechanics and isolate provider-specific configuration. Do not assume a scope name or response from one provider has the same meaning at another.
+
+## 79. Secure OAuth Beyond Protocol Mechanics
+
+Correct OAuth sequencing does not replace secure transport, certificate validation, client storage, and local session handling. After a successful external flow, the application must still protect the resulting credentials and enforce local permissions. Design the browser, mobile, and API boundaries together rather than reviewing only the consent redirect.
+
+## 80. Mobile OAuth and Return Paths
+
+A mobile client may send the user to a browser and receive the result through a registered return link. Custom schemes can have ownership and interception concerns. Platform-associated links can provide a different way to bind the return destination to the intended app.
+
+Regardless of mechanism, validate the return, correlate it to the initiated flow, and use PKCE for the public client rather than relying on a static secret.
+
+## 81. OAuth Testing Strategy
+
+Test successful authorization, denied consent, incorrect or missing `state`, unexpected redirect URIs, failed PKCE verification, expired credentials, revoked permissions, and provider outages. Use a controlled test provider or mock where useful so failure paths can be reproduced. Verify what the client shows and what the API refuses, not only whether a token was received.
+
+## 82. OpenID Connect: Authentication on Top of OAuth
+
+| Artifact | Main purpose |
+| --- | --- |
+| OAuth access token | Authorizes the client to call a protected resource within the granted access |
+| OIDC ID token | Conveys standardized authenticated identity information to the intended client |
+| Application session | Remembers the application's own authenticated interaction after login |
+
+OAuth delegates authority. **OpenID Connect (OIDC)** adds a standardized identity layer. Do not treat an arbitrary access token as a standardized sign-in assertion.
+
+## 83. Single Sign-On
+
+Several applications can trust the same identity provider. Once the user has authenticated there, the provider may reuse its login state for an eligible application, giving the user a single sign-on experience. Each application still controls its own session and resource permissions. One identity does not imply every application grants the same access.
+
+## 84. OAuth Decision Framework
+
+- Need **user delegation**? Choose an authorization-code flow appropriate to the client.
+- Public client? Do not count on an embedded secret; use **PKCE**.
+- No human user? Use **client credentials** for authorized service access.
+- Need standardized sign-in identity or SSO? Use **OIDC** rather than interpreting an arbitrary access token as identity.
+- Across flows, keep scopes narrow, validate relevant state and redirects, and plan renewal, revocation, and failure behavior.
+
+---
+
+## 85. Authorization: Authenticated Does Not Mean Allowed
+
+Evaluate four inputs:
+
+1. **Principal:** Which user or service is asking?
+2. **Action:** Read, edit, delete, transfer, administer, or something else?
+3. **Resource:** Which exact record, account, file, or object?
+4. **Context and policy:** Which rules apply right now?
+
+A valid token for a document API is not proof the caller can edit every document.
+
+## 86. RBAC Mental Model
+
+**Role-Based Access Control** groups permissions around job functions. Assign users to roles, and grant reusable permissions to roles. For example, an `Editor` can change content while a `Viewer` cannot. RBAC is easy to explain when job responsibilities are stable and permissions fit a manageable set of bundles.
+
+## 87. RBAC in Organizational Hierarchies
+
+A bank can define separate roles for teller, loan officer, and branch manager. Common permissions can be assigned according to job responsibility rather than one user at a time. Review role membership carefully: assigning the wrong role can grant an entire bundle. Do not assume that a more senior role should inherit every permission unless policy says it should.
+
+## 88. Role Explosion
+
+Roles such as `RegionalManager`, `RegionalManagerAfterHours`, and `TemporaryRegionalManagerForSensitiveRecords` suggest that different dimensions are being encoded as separate roles. As dimensions combine, roles multiply and become hard to review. Keep the stable job role and express region, time, and sensitivity as separate conditions where that fits.
+
+## 89. ABAC Mental Model
+
+**Attribute-Based Access Control** evaluates attributes about the principal, action, resource, and environment. An example policy: allow viewing a classified internal record only when the principal's department matches the record's department and the required conditions hold.
+
+ABAC expresses changing conditions directly, but it depends on trustworthy, available attributes and more complex evaluation and debugging.
+
+## 90. Contextual Authorization: Healthcare Example
+
+The `Doctor` role establishes a general capability. A separate rule checks whether the doctor is assigned to the specific patient. A governed emergency policy can allow an exception, with an auditable reason and context. The same doctor can therefore be allowed for patient A and denied for patient B without creating a different role for every patient.
+
+## 91. Centralized Policy Engines and Open Policy Agent
+
+A policy engine such as Open Policy Agent illustrates separating rule definitions from service business code. Teams can review, test, version, and distribute rules more consistently. The service still supplies trustworthy inputs and enforces the result. A correct policy engine does not help an endpoint that forgets to ask for a decision.
+
+## 92. RBAC vs. ABAC Performance and Caching
+
+A stable role check can be simpler than evaluating up-to-date resource ownership, time, location, and device trust for every request. Caching can help, but a cached **allow** can outlive a changed role, revoked share, expired access window, or new policy.
+
+Cache only where freshness is understood. Consider policy version, resource and principal context, invalidation, and the acceptable permission-change delay.
+
+## 93. Authorization in Microservices
+
+Many services can expose protected paths. If each invents its own rules, access can vary for the same action. Choose common policy inputs, decision semantics, updates, and tests. Enforcement belongs at the service that knows the actual resource; authentication at an API gateway does not replace object-level authorization downstream.
+
+## 94. Centralized vs. Distributed Policy Evaluation
+
+| Model | Benefit | Failure to design for |
+| --- | --- | --- |
+| Central authorization service | Consistent decision point and centralized policy changes | Network latency, service availability, and request fan-out |
+| Local or distributed policy engines | Local evaluation and less request-time coupling | Policy drift, stale versions, and inconsistent supporting attributes |
+
+A useful distinction: **where policy is authored** does not have to be the same as **where policy is evaluated**. Define what services do when a trustworthy decision cannot be obtained.
+
+## 95. Resource-Level and Hierarchical Permissions
+
+The Google Drive course example illustrates that application access does not grant access to each individual file. Model ownership, sharing, folder inheritance, exceptions, and conflict resolution explicitly.
+
+**Dry run:** A user can view a parent folder, but a child file has an explicit restriction. Whether the file is visible depends on the inheritance and precedence rules. Write and test those rules rather than relying on assumptions.
+
+## 96. Audit Trails and Decision Reasoning
+
+Record who attempted which action, on what resource, when, and with what allow or deny outcome. Where practical, include a policy identifier and enough context to explain the decision. Capture denied attempts as well as successful access, but avoid recording raw credentials or unnecessary sensitive attributes. Useful audits support investigation without creating another sensitive data leak.
+
+## 97. Authorization Testing: Allowed and Denied Paths
+
+Test a permitted user and a similar user who should be denied. Cover wrong resource owner, wrong department, changed role, expired emergency permission, conflicting inheritance, and bypass attempts through alternate protected endpoints. Negative tests matter because an access-control bug can leave all normal functionality appearing to work.
+
+## 98. Zero-Trust Authorization
+
+An internal network location is context, not automatic permission. Validate identity and authorize each protected access using the evidence and policy appropriate to it. Device trust, location, and authentication strength can inform the decision without replacing it. The service must still know which resource and action the request targets.
+
+## 99. RBAC vs. ABAC Decision Framework
+
+Choose **RBAC** for stable job functions and understandable permission bundles. Choose **ABAC** when access depends on resource relationships, department, time, device trust, or other dynamic context. Review the quality and freshness of attributes before depending on them for sensitive decisions. Combine the models when only some rules need contextual flexibility.
+
+## 100. Hybrid RBAC Plus ABAC
+
+Use a role for broad eligibility and contextual checks for the exact resource. For example, require `Doctor` **and** an assigned-patient relationship, unless an explicit emergency policy permits access. Decide how normal role grants, explicit restrictions, and emergency exceptions interact. Ambiguous precedence makes both enforcement and audit explanations unreliable.
+
+---
+
+## 101. Complete End-to-End Architecture
+
+**Worked example: Shared-file application**
+
+1. A user proves identity, possibly with MFA or external OIDC sign-in.
+2. The application establishes a session or issues a suitable access credential.
+3. The user requests `edit` on file `F123`.
+4. The file service validates the credential for its audience and purpose.
+5. The service evaluates the user's role, sharing relationship, resource rules, and relevant context.
+6. The service allows or denies the operation and records the decision.
+7. If permissions change later, enforcement reflects the change according to the defined cache and credential-freshness model.
+
+**Important:** Passing validation at step 4 establishes trusted context. It does not authorize editing at step 5.
+
+## 102. Cross-System Dependencies and Weakest Links
+
+| Strong control | What can still defeat it |
+| --- | --- |
+| Hardware-backed MFA | A weak recovery process that disables it |
+| Resilient app fleet | A shared session store that cannot validate sessions |
+| Correct JWT signatures | Broad signing-key compromise or missing audience checks |
+| Correct OAuth flow | Mishandled redirects, token storage, or local sessions |
+| Tested ABAC rules | Stale attributes, stale cached allows, or an unprotected path |
+
+Review failures across handoffs instead of certifying each component in isolation.
+
+## 103. Security Design Review Checklist
+
+- [ ] The authentication evidence fits the protected action, and recovery preserves the intended assurance.
+- [ ] Sessions or tokens have clearly defined storage, expiry, logout, and revocation behavior.
+- [ ] Cookies, client storage, transport, logs, and credential handling match the threat model.
+- [ ] JWT verifies allowed algorithms, signatures, expected issuer, audience, expiry, and purpose.
+- [ ] Key distribution, routine rotation, and compromise recovery are planned.
+- [ ] OAuth flow, PKCE, scopes, state, redirects, refresh, and provider failures are covered.
+- [ ] OIDC handles standardized identity when required.
+- [ ] Every protected operation enforces resource-specific policy.
+- [ ] Policy changes, caching, hierarchy, and exceptions have explicit semantics.
+- [ ] Audits and tests cover valid and denied paths.
+
+## 104. Mini Case: Consumer Application
+
+Make routine sign-in practical. Consider possession-based or passwordless methods on capable devices, with risk-based step-up for unusual activity. A mobile-first app can use API tokens with protected storage and controlled renewal. A consumer design still needs resource checks, safe factor replacement, and a clear rule for what logout invalidates.
+
+## 105. Mini Case: Enterprise System
+
+An enterprise with stable job functions can start with RBAC. Strong MFA or hardware keys may be justified for privileged access. Add ABAC for device trust, resource classification, or highly contextual restrictions. Use consistent policy across services, and train and audit the help desk because recovery can override strong primary controls.
+
+## 106. Mini Case: Banking High-Value Action
+
+Allow routine viewing at the appropriate login assurance. Require step-up for a sensitive transfer when policy calls for it. After step-up, verify account access, the requested action, and any applicable limits or conditions. Audit the identity, action, resource, outcome, and relevant decision context without exposing credentials.
+
+## 107. Guided Design Worksheet
+
+1. Choose primary and fallback factors for the web and mobile clients.
+2. Map lost-device recovery, revocation, and help-desk escalation.
+3. Choose sessions, tokens, or hybrid; state where authoritative login state lives.
+4. If using JWT, specify validation, lifetime, refresh, and key rotation.
+5. For external integration, identify OAuth actors, flow, scopes, PKCE, state, redirect, and OIDC needs.
+6. Choose RBAC, ABAC, or hybrid and decide where policy is evaluated.
+7. Define resource rules, policy freshness, audits, and at least one denied-path test per sensitive operation.
+
+## 108. Interview Questions With Answer Cues
+
+| Question | What a strong answer explains |
+| --- | --- |
+| Why is MFA stronger? | Independent evidence makes one stolen secret insufficient; recovery must preserve that independence |
+| When prefer sessions to JWT? | Central control, prompt invalidation, and no need for local distributed validation |
+| What is JWT's main risk? | It is a chain of risks: key trust, algorithms, claims, lifetime, client storage, and revocation |
+| Why use a code before tokens? | Separate user navigation from credential exchange; the temporary code is not the API token |
+| What does PKCE protect? | Code redemption is bound to a verifier established by the initiating client |
+| When prefer ABAC? | Context and resource relationships matter, and the team can operate attribute freshness and policy evaluation |
+
+## 109. Common Misunderstandings and Design Traps
+
+- **“Password complexity solves credential risk.”** It does not remove reuse, phishing, or exposure.
+- **“Having MFA means the account is safe.”** Inspect enrollment, device replacement, and recovery.
+- **“JWT is more secure because it is stateless.”** Local validation trades off against revocation, key, and client-storage complexity.
+- **“A valid signature means allow access.”** Validate purpose and audience, then apply resource policy.
+- **“OAuth access tokens are login assertions.”** Use OIDC for standardized identity.
+- **“RBAC can express everything cleanly.”** Contextual exceptions can create role explosion.
+- **“Internal requests are trusted.”** Internal location is not authorization.
+
+## 110. Frequently Asked Questions
+
+- **Is SMS MFA useless?** No. It can improve on password-only access, but telecom risks and availability limit where it fits.
+- **Are token systems completely stateless?** No. Local access-token validation can be stateless while refresh, keys, revocation, and policy use managed state.
+- **Does a signed JWT hide the payload?** No. The signed compact JWT discussed here protects integrity, not confidentiality.
+- **Are OAuth and OIDC the same?** No. OAuth delegates access; OIDC adds standardized identity.
+- **Should every service write its own unrelated permission model?** No. Author and test policies consistently, whether evaluation is central or local.
+
+## 111. Self-Test and Review Questions
+
+1. A password and a PIN are required. Are these two independent factor categories?
+2. A user loses a hardware key. What prevents the recovery path from undermining the original assurance?
+3. Server A stores sessions in memory. Why does the next request fail on server B, and what are two remedies?
+4. An API verifies JWTs locally. Does logout immediately invalidate every issued access token?
+5. A token is signed correctly but intended for Payments. Can Inventory accept it?
+6. Which cookie setting limits JavaScript reads? Which restricts transmission to HTTPS? Which addresses cross-site sending?
+7. What does PKCE bind, what does `state` correlate, and why must redirect destinations be validated?
+8. Which OAuth flow fits a background job acting as itself? Which layer adds standardized user identity?
+9. A doctor has the right role but is not assigned to the patient. What model can express the extra condition?
+10. A shared file's permission is revoked. How can a cached allow remain dangerous?
+
+**Answer cues:** 1. No, both are knowledge. 2. Strong recovery evidence, controlled replacement, and audit. 3. B cannot read A's session; use sticky routing or shared storage. 4. Not necessarily; it depends on expiry and revocation checks. 5. No, not if the audience excludes Inventory. 6. `HttpOnly`, `Secure`, `SameSite`. 7. Code redemption, request-to-response correlation, and trusted return destination. 8. Client credentials and OIDC. 9. ABAC or a hybrid. 10. The cached decision can outlive the grant unless invalidated or otherwise bounded.
+
+## 112. Quick Revision Sheet and Section Conclusion
+
+| If the question is... | Remember... |
+| --- | --- |
+| How do we prove identity? | Independent factors appropriate to the threat, with safe enrollment and recovery |
+| How do we remember login? | Session = server-owned state; token = credential carrying claims; hybrid = deliberate split |
+| What is a signed JWT? | Header + payload + signature; validate rather than merely decode |
+| How do we limit stolen-token exposure? | Short access lifetime, protected renewal, and explicit revocation behavior |
+| How does an app get limited external access? | OAuth flow, narrow scopes, trusted returns, secure token lifecycle |
+| How does a public client protect the code exchange? | PKCE verifier and challenge |
+| How does a client learn standardized identity? | OpenID Connect |
+| How do we grant stable job permissions? | RBAC |
+| How do we enforce resource and context rules? | ABAC, resource-level rules, or a hybrid |
+| How do we keep enforcement trustworthy? | Validate at the boundary, keep policy current, audit decisions, and test denials |
+
+**Final takeaway:** Identity proof, login persistence, delegation, and permission checks are separate decisions. Design each from the threat model, then test the handoffs. A secure login does not repair unsafe recovery, a valid token does not grant arbitrary access, and a correct policy cannot protect an endpoint that fails to enforce it.
+
+> **Revision structure:** All 112 topics retain the handout's order. The session-routing, JWT-audience, OAuth-code, and file-permission dry runs show how to distinguish identity proof, credential validity, and authorization in an interview or design review.
