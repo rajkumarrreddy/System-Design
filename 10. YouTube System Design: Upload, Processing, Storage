@@ -1,5 +1,5 @@
 # YouTube System Design: Upload, Processing, Storage, Streaming, and Recommendations
-
+.
 > These notes describe a YouTube-scale system-design exercise. The scale figures are assignment assumptions, and the proposed architecture is not a claim about YouTube's current internal implementation.
 
 ## 1. Start With the Big Picture
