@@ -1,0 +1,634 @@
+# Section 22: Monitoring, Observability, SLOs, Alerting, and Chaos Engineering
+
+These revision notes cover **all 80 parts from both batches of the handout**, in the original lecture order. The central lesson is that a system is not production-ready just because it works on a normal day. It also needs to explain unexpected behavior, measure whether users are affected, direct responders toward useful action, and demonstrate that it can handle failure.
+
+**The operational resilience loop:** Observe → Define acceptable service → Measure error-budget consumption → Alert → Respond → Test resilience → Learn and improve.
+
+> **Course examples:** Netflix, Stripe, Spotify, Amazon, and the named tools illustrate design principles from the handout. They are not claims about current internal implementations or exact company targets.
+
+## Contents
+
+1. **Parts 1–15:** Building observable systems
+2. **Parts 16–30:** Implementing and operating the observability stack
+3. **Parts 31–45:** SLIs, SLOs, error budgets, and reliability decisions
+4. **Parts 46–60:** Designing effective alerts and incident response
+5. **Parts 61–75:** Chaos engineering, game days, and resilience testing
+6. **Parts 76–80:** Integrated walkthrough, architect decisions, and interview worksheet
+
+---
+
+# Lecture 1: Building Observable Systems
+
+## 1. What operational confidence means
+
+- Architecture decisions determine how traffic moves, services communicate, data is stored, and faults are isolated. Operational design determines whether engineers can **observe, assess, respond to, and validate** that architecture.
+- The section is a feedback loop, not a tool catalog. Telemetry provides evidence; SLIs and SLOs give it meaning; error budgets connect reliability to engineering decisions; alerts direct human attention; chaos experiments test the assumptions.
+- A weakness anywhere in the loop affects the others. If a failure is invisible, the team cannot diagnose it. If alerting is noisy, an accurate signal may still be ignored. If failover is never tested, a diagram can create confidence the system has not earned.
+
+## 2. Why local debugging does not scale to production
+
+- A debugger or print statement explains one execution in one process. A production request may cross many machines, services, networks, databases, and team boundaries.
+- Real traffic volume, concurrent activity, timing, and user behavior can create **production-only failures** that do not reproduce in development.
+- Example: Some users experience slow checkout even though host checks are green, average CPU is normal, and a developer's test checkout succeeds.
+- The question changes from “Can I reproduce this exact execution?” to “What did production record that lets me reconstruct it?”
+- **Design implication:** Instrument before the incident. An unrecorded identifier, event, or timing measurement cannot be recovered from telemetry after the fact.
+
+## 3. Monitoring vs. observability
+
+| Concept | Main question | Example |
+|---|---|---|
+| **Monitoring** | Did a known or predefined condition occur? | Is the server up? Did CPU cross a threshold? |
+| **Observability** | Can I infer what happened internally and investigate a question I did not predict? | Why are mobile checkout requests from Europe slower on Tuesdays? |
+
+- Monitoring is still useful for health checks, trends, and known failure conditions. Observability is what lets you go beyond those predefined questions.
+- Data volume is not the same as observability. Telemetry must be meaningful, queryable, and correlated across components.
+- **Review test:** Could we investigate tomorrow's unexpected issue with today's instrumentation, or would we need a new deployment and another occurrence of the problem?
+
+## 4. The three pillars and how they complement one another
+
+| Signal | Best at | Question to ask |
+|---|---|---|
+| **Metrics** | Quantitative patterns across time | When did behavior change, and how widespread is it? |
+| **Logs** | Details of individual events | What happened during this operation or request? |
+| **Traces** | The distributed path, relationships, and timing | Where did this request wait, fail, or propagate an error? |
+
+**Memory hook:** Metrics detect the pattern. Logs explain the event. Traces reveal the journey.
+
+## 5. Metrics: the efficient, aggregate view
+
+- Metrics are numerical time series: request volume, error rate, response time, CPU use, and memory consumption.
+- Counts, rates, averages, and percentiles summarize many events. That efficiency makes metrics useful for dashboards, capacity trends, recurring patterns, and longer historical retention.
+- If error rate jumps at 2 p.m., the metric gives responders a starting time, magnitude, and scope. It does not explain which request failed or show its error message.
+- Choose names and dimensions that support operational questions, not just values that are easy to count.
+
+## 6. Why detection is not diagnosis
+
+- Aggregation deliberately hides per-event details. A broad latency metric may look acceptable while one client category or region is suffering.
+- Use bounded dimensions to narrow the issue, then move to structured logs and traces for individual requests.
+- Do not try to recover all lost detail by labeling metrics with every user or request ID. That moves an event-level problem into a time-series system and creates a cardinality problem.
+
+## 7. Structured logging
+
+- Write consistent, machine-readable records, such as JSON. A logging system can then parse, index, filter, and group fields instead of forcing responders to read free-form text across machines.
+- Useful fields include `timestamp`, `service`, `operation`, `request_id`, `trace_id`, and `error_code`. User-related context belongs in telemetry only where appropriate and permitted.
+- Ask: Which service emitted this? What was it doing? Which request did it belong to? When did it occur? What error or state was observed?
+- JSON alone is not enough. If teams use different names or meanings for equivalent fields, centralized logs are still hard to query.
+
+## 8. Correlation IDs
+
+1. Associate a correlation ID with the incoming interaction.
+2. Record it in relevant telemetry from the first service.
+3. Propagate it with downstream calls.
+4. Have each participating service record the same identifier.
+5. Query that identifier to reconstruct the interaction across services.
+
+- Similar timestamps help narrow a search but do not prove two events belong to the same request. Correlation provides that link.
+- Context propagation is a **cross-team contract**, even when services use different technologies. A boundary that drops the identifier breaks the operational story without necessarily breaking the application.
+
+## 9. Distributed tracing: traces and spans
+
+- A **trace** represents one distributed execution. A **span** represents one operation within it, such as an internal call, external API request, or database query.
+- Span relationships reveal the request path. Span durations show where time was spent. Errors on spans help distinguish where a fault first appears from where later services report it.
+- A slow parent span may be **waiting on another operation**, not doing slow work itself. For parallel calls, do not simply add every span duration to explain the end-to-end latency.
+- Tracing is valuable in microservices because one user action may touch many independently operated services.
+
+## 10. Worked example: slow checkout
+
+- A metric shows that checkout latency increased. The team initially suspects payment because it is near the end of checkout.
+- An affected trace shows that the inventory service waited on a slow database query before payment was reached.
+- Logs associated with that request give detailed context for investigating the query.
+- **Lesson:** The service where the user notices a symptom is not necessarily the service where the problem originated.
+
+## 11. How to combine the pillars during an incident
+
+1. Use **metrics** to find the onset, magnitude, and affected operation or cohort.
+2. Use **traces** to inspect an affected request path and identify slow or failing spans.
+3. Use **logs** to retrieve detailed events and error context from the relevant services.
+4. Connect evidence with compatible timestamps and identifiers. The order of logs and traces may vary; the important part is preserving context while moving between them.
+
+A platform may make these transitions easy, but it cannot correlate evidence that the application never recorded. The practical test is whether responders can get from a user symptom to usable evidence without guessing across three unrelated tools.
+
+## 12. Sampling at scale
+
+- Keeping every log and trace span can overload collection, processing, and storage. Decide which evidence merits full detail and which can be sampled.
+- Prioritize errors, slow requests, and unusual behavior while retaining enough normal traffic for comparison.
+- Sampling must be appropriate for the question. A trace dataset that intentionally keeps failures more often than successes is useful for debugging, but its raw failure percentage does **not** represent production failure rate.
+- Design for growth: What would you retain if traffic increased tenfold? Which rare conditions would your policy miss?
+
+## 13. Cardinality explosion
+
+- Every distinct combination of metric labels creates a separate time series. For example, 10 services × 5 regions × 20 routes can produce up to **1,000 combinations** before adding another label.
+- Use bounded dimensions such as service, region, status category, and route template. Prefer `/orders/{id}` over `/orders/12345` as a route label.
+- User IDs, session IDs, and request IDs belong in logs or traces, not ordinary metric labels. High cardinality increases storage, processing, and query pressure even if few people use those series.
+
+## 14. Real-time vs. batch processing
+
+| Processing model | Use it for | Trade-off |
+|---|---|---|
+| **Real time** | Active incidents, rapidly burning budgets, immediate alert evaluation | Faster response, higher cost and operational complexity |
+| **Batch** | Historical reporting, recurring patterns, retrospective analysis | More efficient, but late data cannot help during an urgent incident |
+
+**Decision rule:** Pay for real-time processing where latency changes what the responder can do. Do not make every telemetry path real time by default.
+
+## 15. Observability as a production discipline
+
+- **Design and culture:** Agree on instrumentation standards, field definitions, and context propagation during design. Backend capabilities cannot compensate for inconsistent application telemetry.
+- **Privacy:** Minimize or redact sensitive fields while preserving relevant debugging context.
+- **Security:** Treat telemetry as sensitive because logs can expose user behavior and traces can reveal system internals.
+- **Economics:** Balance storage, retention, sampling, query load, and instrumentation overhead against investigative value.
+- **Goal:** Enough actionable visibility to operate confidently, not the maximum number of metrics, charts, logs, or spans.
+
+---
+
+# Lecture 2: Implementing the Observability Stack
+
+## 16. Treat the stack as its own distributed data system
+
+**Flow:** Instrument → Collect → Parse or transform → Store or index → Query and visualize → Evaluate alerts.
+
+Choose tools for two reasons: each must perform its own job, and the tools must work together during an incident. Assign ownership for collection, storage, visualization, alerting, scaling, and upgrades. Design for security, cost, and evolution at each stage.
+
+## 17. Prometheus: pull-based metrics
+
+- Applications expose metrics; Prometheus discovers or is configured with targets and periodically scrapes them. The scraped samples form time-series data for querying and alerting.
+- **Pull benefit:** A user-facing service does not have to deliver each metric update to a monitoring endpoint or block on that endpoint's availability.
+- **Important limit:** A missed scrape can leave a gap. A later reading of a cumulative counter may still include increments if the counter did not reset, but it cannot reconstruct individual events or their exact timing.
+- Pull changes **who collects** telemetry, not whether applications must instrument useful measurements. Plan scrape behavior and target discovery for the system's scale and topology.
+
+## 18. Grafana: a common operational view
+
+- Grafana visualizes multiple sources and can evaluate alerts. The handout's example uses Prometheus for real-time metrics, InfluxDB for high-precision time series, and Elasticsearch for log-derived information.
+- A unified dashboard can align latency and error trends over the same period without owning all the underlying data.
+- Organize dashboards around questions: Are users affected? When did it start? Which operation or dependency changed? Is it isolated or widespread?
+- A shared view does not fix incompatible timestamps, retention, labels, or definitions.
+
+## 19. ELK: a centralized logging pipeline
+
+| Component | Responsibility |
+|---|---|
+| **Logstash** | Collect, parse, transform, and normalize logs from multiple sources. |
+| **Elasticsearch** | Index the processed records so they can be searched at scale. |
+| **Kibana** | Search and visualize the indexed data. |
+
+Centralization allows responders to search across services without logging into individual machines. It does not repair missing request IDs or inconsistent event meanings. Collection, transformation, indexing, and analysis are separate design stages.
+
+## 20. Scaling ELK
+
+- **Index sizing:** Plan around sustained indexing volume, not just initial data size.
+- **Shard distribution:** Avoid uneven storage or compute pressure. There is no universal shard count.
+- **Retention:** Keep useful incident evidence long enough without assuming all logs must live indefinitely.
+- **Cost and ownership:** More services and verbose events increase storage and processing. Assign responsibility for tuning, scaling, and controlling log volume.
+- **Failure mode:** A logging platform that becomes unstable under load may lose diagnostic visibility exactly when production is failing.
+
+## 21. Fluentd: collection, transformation, and routing
+
+- The lecture presents Fluentd as a lightweight, cloud-native alternative to Logstash for collection and processing.
+- Plugins handle heterogeneous inputs and destinations such as Elasticsearch, Splunk, or cloud storage.
+- The collector decouples producers from storage destinations. Routing or normalization can change without modifying business logic.
+- A flexible collector still needs its own operational checks. Bad parsing or routing can quietly remove needed evidence. Choose based on environment and team requirements, not a universal winner.
+
+## 22. OpenTelemetry: a vendor-neutral instrumentation boundary
+
+- Instrument services using a common telemetry model and propagate request context consistently. Export to a compatible backend such as Jaeger, Zipkin, or a commercial platform.
+- This reduces the need to rewrite application instrumentation when storage and analysis destinations change.
+- The common approach spans **traces, metrics, and logs**, improving consistency across signals.
+- **Limit:** Standard instrumentation does not make provider-specific queries, dashboards, retention, pricing, or access models interchangeable.
+
+## 23. Jaeger: distributed trace analysis
+
+- Jaeger illustrates how a trace backend lets responders inspect the participating services, span sequence, timing, and error propagation.
+- One request can create many spans. At high traffic, full trace retention can cost far more than aggregate metrics, making sampling and retention essential.
+- Preserve enough traces for the requests you care most about. A cheap storage design that routinely discards rare failures does not meet the diagnostic goal.
+
+## 24. Cross-tool correlation
+
+- Standardize **request and trace context**, **timestamps and time precision**, **field meanings**, and relevant **dimensions**.
+- Compare retention windows: a Grafana chart may still show the incident after the corresponding Kibana logs or traces have expired.
+- Understand sampling: a broad failure visible in metrics does not guarantee a particular trace was retained.
+- Move from aggregate metrics to a subset using time, service, operation, or region. Then pivot from a trace or event to related logs using an identifier. Do not put unique IDs into normal metric labels to force that link.
+
+## 25. Unified platforms vs. composable stacks
+
+- **Unified platforms:** Datadog, New Relic, and Honeycomb illustrate one operational interface, tighter cross-signal correlation, and less self-managed integration.
+- **Trade-offs:** Provider lock-in, less customization, and potentially higher service cost. Dashboards, queries, alerts, and team workflows can remain coupled even with vendor-neutral instrumentation.
+- **Composable stacks:** More freedom to swap and tune components, but the team owns cross-tool integration, scaling, and maintenance.
+- Compare **total ownership cost**, including engineering time and operational expertise. Open source is not automatically cheaper; managed integration is not automatically better.
+
+## 26. Cloud-managed vs. self-hosted observability
+
+- Course examples: AWS CloudWatch and X-Ray; Google Cloud Monitoring, Cloud Logging, and Cloud Trace.
+- Managed services can simplify integration with cloud infrastructure and transfer upgrades, scaling, and maintenance of the underlying platform to the provider.
+- Self-hosting offers more control but puts deployment, tuning, capacity, upgrades, and platform incidents on the team.
+- Managed does **not** mean the provider chooses meaningful instrumentation, budgets, dashboards, or alerts for your application.
+
+## 27. Head, tail, and intelligent trace sampling
+
+| Strategy | Decision point | Benefit | Cost or limitation |
+|---|---|---|---|
+| **Head-based** | At trace start | Reduces data early and simplifies the pipeline | Does not know the eventual latency or errors |
+| **Tail-based** | After enough trace data arrives to evaluate the outcome | Can retain slow and failed traces | Requires buffering, processing, and assembling related spans |
+| **Intelligent or priority-based** | According to policy and available context | Prioritizes diagnostically valuable traces while sampling routine traffic | Needs a representative normal baseline; selective retention can bias aggregate conclusions |
+
+Choose based on when you know a trace is interesting, how much the pipeline can hold, and whether you can still investigate normal traffic and rare events.
+
+## 28. Telemetry schema evolution
+
+- Metric names, label dimensions, log fields, and context conventions are **interfaces** consumed by dashboards, alerts, saved queries, and integrations.
+- A change can break operations without breaking the application. Old and new service versions may also emit different representations at the same time.
+- **Migration sequence:** Identify consumers → introduce a compatible or versioned representation → update and test queries, alerts, and dashboards → retire the old format after consumers migrate.
+
+## 29. Instrumentation overhead
+
+- Measurements, logs, and spans cost CPU to create, memory to buffer, and bandwidth to export. The backend pays to process and store them.
+- Excessive synchronous logging or tracing can change the application latency you are trying to measure.
+- Benchmark under peak load. Reduce low-value detail, bound buffering, and keep telemetry delivery from becoming a critical dependency of the user request path.
+
+## 30. Security, ownership, and stack selection
+
+- Use access control, encryption both in transit and at rest, and audit trails. Telemetry can expose user interactions, topology, internal behavior, and vulnerabilities.
+- Start with operational questions, assign roles to the signals, choose ingestion and storage models, and design correlation before selecting the final tool mix.
+- Include cardinality, sampling, retention, application overhead, operating expertise, and schema evolution in the decision.
+- **Selection test:** Can the team afford, secure, operate, and evolve this stack while using it to answer real production questions? Popular tools and attractive dashboards are not enough.
+
+---
+
+# Lecture 3: SLIs, SLOs, and Error Budgets
+
+## 31. Reliability must describe what users receive
+
+A healthy web process can pass a health check while its database is down and users cannot complete an action. Start with user journeys such as search, uploads, payments, and playback. Determine what success and acceptable latency mean for each. Internal health signals help explain a failure; they do not always measure it.
+
+## 32. Service Level Indicator: what you measure
+
+- An **SLI** is a measurable property of user-visible service quality.
+- Examples: percentage of eligible searches returning results in under 100 ms, or percentage of eligible uploads completing without errors.
+- For an event-based SLI: **SLI = good eligible events ÷ all eligible events**. Raw latency measurements may form a distribution; a latency SLI can express the fraction that meets a user-relevant threshold.
+
+## 33. What makes a good SLI
+
+1. **Observable:** It comes from a real interaction or a measurement that accurately represents it.
+2. **Aggregatable:** It can be evaluated across a defined request population and window.
+3. **User-relevant:** A meaningful change corresponds to a difference users would care about.
+
+**Test:** Would users notice if this indicator got significantly worse? CPU, queue depth, and connection counts are often better diagnostic metrics than formal SLIs.
+
+## 34. Service Level Objective: how good it should be
+
+An **SLO** is a target for an SLI over a specific evaluation window.
+
+- Vague: “Search should be fast.”
+- Precise: “At least **99.5%** of eligible search requests return successfully in **under 200 ms**, over a **rolling 30-day window**.”
+- The operation, good-event definition, target, and time window all matter. A target with no defined window is incomplete.
+- A precise SLO can still be wrong if it protects the wrong experience or chooses a target users do not need.
+
+## 35. Balancing user expectations, effort, and cost
+
+- Too strict: Redundancy, conservative deployments, and operational staffing may cost more than the additional user benefit justifies.
+- Too loose: The team can meet the objective while users regularly experience unacceptable failures.
+- Start with the importance of the journey and what users can tolerate. Then assess engineering cost. Do not turn current limitations into user expectations simply because they are easy to measure or meet.
+
+## 36. Different journeys deserve different objectives
+
+In the course's Netflix example, buffering affects the core playback experience more directly than slightly slower catalog browsing. Different SLOs can guide where stronger reliability investment belongs. One aggregate for an entire product can hide the failure of a critical journey.
+
+## 37. Error budget: the allowed unreliability
+
+**Allowed bad fraction = 1 − SLO target**
+
+For a **99.9% SLO**, the error-budget fraction is **0.1%**.
+
+| Budget type | Calculation | Result |
+|---|---|---|
+| **Request-based** | 1,000,000 eligible requests × 0.001 | 1,000 allowed bad requests |
+| **Time-based** | 30 × 24 × 60 minutes × 0.001 | 43.2 minutes of unavailable time |
+
+- If 250 of the 1,000 allowed bad requests occur, **25% of the budget** is consumed at that traffic total.
+- Request and time budgets are not interchangeable. Identical outage durations at peak and off-peak can consume different request budgets.
+- An error budget is a limit, not permission to create bad experiences deliberately.
+
+## 38. Reliability as a resource for managing change
+
+- New deployments create value and risk. Avoiding all change protects short-term stability at the cost of product progress.
+- A healthy budget gives teams room for reasonable release risk. Rapid consumption or exhaustion strengthens the case for risk reduction and reliability work.
+- The budget is useful only if it influences what the organization does next.
+
+## 39. Error-budget policy
+
+The handout uses the Google SRE model to explain why teams should agree **before an incident** on how measured service quality affects release decisions.
+
+1. Define user-centered SLIs and SLOs.
+2. Calculate the budget and measure consumption.
+3. Define who reviews budget state and what kinds of change are acceptable at different levels of risk.
+4. When the policy is triggered, reduce risky deployments or shift effort toward reliability.
+5. Make the decision on observed user impact, not a dispute over whether product delivery or stability should always win.
+
+## 40. SLI measurement boundaries and populations
+
+- Define exactly **where timing starts and stops**, which operations count, and how eligible requests are selected.
+- Load-balancer timing may omit client-side network or processing delays. It can be a useful backend measurement without being the full user experience.
+- Bot or automated traffic can distort a human-facing SLI if its volume or behavior differs.
+- Define good events carefully: a search that returns an error quickly must not count as a successful fast search if the objective is usable results.
+
+## 41. Multiple SLIs rather than one umbrella figure
+
+The course's Stripe example distinguishes API response time, payment success, webhook delivery latency, and dashboard availability. A platform can return fast API responses while payments fail. Track separate critical journeys and give their failures importance according to user and business impact. Do not turn every diagnostic metric into an SLI or let a composite score hide a critical failure.
+
+## 42. SLO windows: stability vs. responsiveness
+
+- **Short windows:** Reveal deterioration quickly but can be dominated by transient spikes.
+- **Long windows:** Give a stable view of service quality but can obscure a recent incident if viewed alone.
+- Use long-window compliance reporting alongside timely burn-rate alerts. The **SLO evaluation window** judges reliability; **alert observation windows** determine whether action is needed now.
+
+## 43. Burn-rate alerting
+
+**Burn rate = observed bad-event fraction ÷ allowed bad-event fraction**
+
+- For a 99.9% SLO, a 1% bad-event rate is **10× burn**: `1% ÷ 0.1% = 10`.
+- Under steady traffic and sustained degradation, a full 30-day request budget would be consumed in about **3 days** at that rate. With less remaining budget or concentrated traffic, the actual time changes.
+- An isolated “error rate above 1%” threshold does not say whether the SLO is threatened. Burn-rate rules link the severity and duration of failure to meaningful budget consumption.
+
+## 44. SLO compliance reporting
+
+- **Internal use:** Find services that repeatedly miss targets, identify where to invest, and question disproportionate reliability effort on less critical journeys.
+- **External use:** Some enterprise agreements include service targets and consequences for misses. Measure and report using the agreed definitions. An internal SLO is not automatically a contractual commitment.
+- Reporting should lead to investigation or decisions. A green report is not enough if the SLI misses the actual user experience.
+
+## 45. Common mistakes and cultural adoption
+
+- Measuring an easy internal metric instead of a user outcome.
+- Choosing a measurement boundary or population that misrepresents users.
+- Setting a target but attaching no action to a miss.
+- Creating budget policies without product or executive support even though they affect roadmaps and releases.
+
+**Complete reliability loop:** Select journeys → define trustworthy SLIs → set SLOs and windows → derive budgets → monitor consumption → alert and report → change engineering priorities when evidence warrants it.
+
+---
+
+# Lecture 4: Effective Alerting
+
+## 46. Every page must be actionable
+
+- **Page** when immediate human action can reduce meaningful impact or credible imminent risk.
+- **Ticket** when work is important but can wait. **Dashboard or report** when information is mainly diagnostic.
+- A self-recovering 30-second CPU spike with no user impact may be visible on a dashboard. Rapid budget consumption may need immediate investigation.
+- Ask: Who can act, what can they do, and what gets worse if they wait?
+
+## 47. Alert fatigue and alert blindness
+
+Repeated non-actionable pages train responders to skim, delay, silence, or ignore them. A genuine incident can then be buried in routine noise. The problem is not volume alone; it is the share of notifications that do not represent distinct, actionable situations. Poor paging makes the incident-detection path itself unreliable.
+
+## 48. Symptom-based vs. cause-based alerts
+
+- **Symptom:** Users cannot pay, or checkout latency is unacceptable. Strong basis for paging.
+- **Possible cause:** Disk usage exceeds 80%, CPU rises, or queue depth increases. Useful for diagnosis or capacity work even when it does not justify a page.
+- **Exception:** A leading indicator can page if it reliably predicts serious imminent impact and gives a human time to intervene.
+- Use internal metrics to explain the incident; use user impact and reliability risk to decide urgency.
+
+## 49. Multi-window, multi-burn-rate alerting
+
+- **Fast burn + short observation:** Detect severe incidents quickly. The handout's extreme example is a rate that would consume a weekly budget in about an hour.
+- **Slower burn + longer observation:** Detect persistent degradation while ignoring brief threshold crossings that consume little budget.
+- A useful rule can check a **longer window** for meaningful cumulative burn and a **shorter window** to confirm the problem is still active. Different rules use different burn thresholds.
+- Do not ignore a persistent moderate failure because it never looked catastrophic at one instant. Do not page repeatedly for a short, harmless spike.
+
+## 50. Severity follows consequences
+
+- Consider affected users, journey criticality, blocked vs. degraded behavior, spread, budget burn, workarounds, and the cost of waiting.
+- A playback outage in the course's Netflix example is more urgent than a recommendation degradation. A database fault absorbed by failover may be less urgent than a small edge service blocking all logins.
+- Severity must change acknowledgement expectations, escalation, or routing. A label by itself does not improve response.
+
+## 51. Context-rich alerts
+
+A useful page tells the responder **what is affected, why it matters now, and where to begin**. Include user impact, scope, timing, owner, dashboard and trace links, related alerts, deployment history, and an investigation step or runbook. A recent deployment or slow dependency span is a clue, not proof of cause.
+
+## 52. Grouping and deduplication
+
+- **Grouping:** Combine related symptoms of a likely shared incident, such as one database outage causing many connection, retry, and latency alerts.
+- **Deduplication:** Prevent repeated evaluations of the same condition from repeatedly paging responders.
+- Use dependency relationships, service paths, incident IDs, or overlapping time windows as evidence. Do not treat automated grouping as proof of root cause.
+- Under-grouping creates alert storms. Over-grouping can hide independent incidents.
+
+## 53. Sustainable on-call rotations
+
+- The **primary** owns initial response. The **secondary** provides backup or escalation when needed.
+- Define acknowledgement expectations, escalation paths, acceptable alert frequency, after-hours compensation, and recovery time after demanding incidents.
+- Route pages to people with the context and authority to act. More responders do not fix bad alert rules, and good rules do not fix unclear staffing.
+
+## 54. Living runbooks
+
+The course's Spotify example illustrates linking alerts directly to runbooks. Include impact checks, relevant dashboards/logs/traces, common causes, safe diagnostic and mitigation steps, recovery verification, and escalation contacts. Update runbooks when real incidents or exercises expose missing steps, changed ownership, stale links, or unsafe assumptions.
+
+## 55. Test alerts end to end
+
+Validate **telemetry collection → rule evaluation → threshold and timing → grouping and severity → routing → delivery → acknowledgement and escalation**.
+
+Test both that the rule fires for the intended failure and that it stays quiet during expected variation. Check links and runbooks, and repeat when teams or routing change. A correct alert expression is not enough if no one receives it.
+
+## 56. Incident-response automation
+
+- Automate predictable, low-risk setup: create the incident channel, notify the relevant engineers, and gather diagnostic context.
+- Prevent duplicate channels, irrelevant pages, and large dumps that obscure useful information.
+- Preserve human judgment for uncertain or high-impact remediation. Automation should reduce time to action, not multiply confusion.
+
+## 57. Post-incident alert analysis
+
+Compare the timeline: **User impact begins → telemetry shows it → useful alert fires → responder acknowledges → mitigation begins → users recover.**
+
+Ask whether the first meaningful notification arrived in time, had useful context, and reached the right people. Look for both missed detection and excessive pages. Convert findings into a change to the rule, threshold, grouping, routing, or runbook.
+
+## 58. Anomaly detection and ML-assisted alerting
+
+- Adaptive baselines can account for daily, weekly, seasonal, or gradual behavior changes that fixed thresholds miss.
+- Unusual does not necessarily mean harmful. A launch may produce a valid spike; gradual degradation can be absorbed into a drifting baseline.
+- Use anomaly detection to complement explicit SLO and symptom alerts. It does not remove the need for actionable paging criteria.
+
+## 59. Observe the alerting system itself
+
+Track alert volume trends, false-positive rate, the share of alerts that lead to action, time to acknowledgement, and time to resolution.
+
+- **Slow acknowledgement:** Investigate delivery, routing, alert fatigue, or staffing.
+- **Fast acknowledgement but slow resolution:** Investigate diagnostic depth, incident complexity, runbooks, or unclear ownership.
+- Repeated pages closed without action are evidence to review a rule, not proof that every one of those pages was wrong.
+
+## 60. Cross-team alert coordination
+
+- When upstream failures are likely to affect downstream teams, share the dependency context so they can assess local impact without independently redoing root-cause investigation.
+- Name an incident owner, define escalation and communication protocols, and run separate workstreams only when justified.
+- **Success criterion:** Actionable evidence reaches the right humans in time, with enough context to act and without burying them in duplicates.
+
+---
+
+# Lecture 5: Chaos Engineering and Game Days
+
+## 61. Designed resilience vs. demonstrated resilience
+
+A diagram can show failover, but real failures combine partial outages, load, timing, network conditions, dependency behavior, and human response. Test whether redundancy activates, faults remain contained, alerts arrive, runbooks help, and recovery restores acceptable service. Resilience is a hypothesis until you have evidence for it.
+
+## 62. Chaos engineering as controlled experimentation
+
+State an expectation → introduce a specific fault → limit its scope → observe behavior → compare with the hypothesis → improve.
+
+The fault is the stimulus. The real subjects are containment, recovery, user impact, and how well the system explains what happened. Finding a broken assumption under safe conditions is useful; “nothing broke” is not the only valuable outcome.
+
+## 63. Netflix and Chaos Monkey: instance failure should not become user failure
+
+The lecture uses deliberate instance termination to test whether a service treats instances as replaceable. This pressures the architecture to provide healthy spare capacity, routing away from failed instances, and state management that does not turn one process loss into an outage. Repeated exercises also build responder familiarity. The lesson is not to copy random production termination as a first experiment.
+
+## 64. Anatomy of a chaos experiment
+
+1. **Baseline:** Record normal user-facing behavior before introducing the fault.
+2. **Hypothesis:** For example, “Losing one inventory instance should not materially degrade checkout because healthy capacity continues to serve requests.”
+3. **Fault:** Choose one meaningful disturbance that tests the hypothesis.
+4. **Blast radius:** Set the service, instance, geography, or traffic cohort allowed to be affected.
+5. **Success criteria:** Specify acceptable user impact, fault containment, and recovery time in advance.
+6. **Abort and rollback:** Define a separate guardrail for halting the experiment and a verified path to remove the fault and restore normal behavior.
+7. **Observe and compare:** Use metrics, logs, traces, and alerts to see what actually happened.
+8. **Follow through:** Document discrepancies, create owned fixes, and repeat the test.
+
+## 65. Blast-radius control
+
+- **Injection scope** is where you apply the fault. **Actual blast radius** includes dependent services and users that may be affected as it propagates. They are not necessarily the same.
+- A small experiment improves safety **and** makes the result easier to interpret.
+- Use automated safeguards tied to measurable impact. Know what signal stops the experiment, how injection stops, and how to verify recovery.
+- Increase scope only after simpler tests establish enough confidence. Do not expose the whole system just because a tool can.
+
+## 66. Game days: test the technical and human systems together
+
+The course's Amazon example uses scenarios such as data-center failure, network partition, and traffic spikes.
+
+- **Technical test:** Failover, isolation, redundancy, load handling, recovery, and telemetry.
+- **Human test:** Recognizing the incident, assigning ownership, using documentation, coordinating across teams, escalating, communicating status, and validating recovery.
+- A failover plan on paper does not prove everyone knows when to trigger it, who can make the decision, or how to confirm it worked.
+
+## 67. Graceful degradation rather than perfect prevention
+
+Failure is inevitable in complex systems; widespread user impact is not inevitable. Design to preserve core journeys when a component fails, potentially with reduced nonessential capability. Combine redundancy, isolation, dependency handling, recovery, and observability. A successful experiment gives evidence for **one hypothesis under tested conditions**, not immunity from future outages.
+
+## 68. Chaos-engineering tools
+
+Chaos Toolkit, Litmus, and Gremlin illustrate the capabilities to evaluate: scoped fault injection, observability integration, automatic safety checks, stop and rollback controls, and reporting. Choose tools that support the whole experiment lifecycle. A tool cannot decide whether the user impact is acceptable or whether the hypothesis is worth testing.
+
+## 69. Chaos engineering and observability reinforce one another
+
+- Metrics establish the severity and spread; logs explain component events; traces expose propagation through dependencies.
+- Look for evidence that failover, retries, redundancy, or isolation behaved as intended. A good end state without explanatory telemetry can still leave an important blind spot.
+- If the service degraded while dashboards and alerts stayed quiet, improve the instrumentation and detection rules. Then repeat the experiment to verify the new visibility.
+
+## 70. Culture, leadership, and psychological safety
+
+- The purpose is to uncover weak assumptions, not to prove that teams never make mistakes. Blame encourages teams to choose only easy experiments or hide results.
+- Leadership must authorize disciplined experimentation and allocate time to fix findings. Early exercises can expose problems previously unseen.
+- Psychological safety complements technical safeguards; it does not replace scope limits, stop conditions, rollback, or accountability for conducting the experiment responsibly.
+
+## 71. Gradual adoption
+
+1. **Non-production:** Begin with a simple instance or dependency fault. Practice observation, safe stopping, and recovery.
+2. **Limited production scope:** Progress only after safeguards, rollback, ownership, and measurement are proven. Production gives realism but increases the need for containment.
+3. **Greater complexity:** Move from individual service failures to network partitions and multi-service scenarios as evidence and team capability grow.
+
+Do not increase complexity while earlier findings remain unresolved or while the team cannot explain the actual impact of a smaller experiment.
+
+## 72. Learning after experiments
+
+Document the injected fault, observed propagation, affected services and journeys, recovery behavior, and differences from the hypothesis. Update runbooks and telemetry where evidence was missing. Create concrete engineering work for weaknesses in isolation, failover, or dependencies. Rerun the appropriate experiment to verify the fix and preserve the result as operational knowledge.
+
+## 73. Microservice-specific failure modes
+
+- Test upstream failures, database connection issues, message-queue failures, and network latency.
+- A caller can be healthy in isolation while its user journey fails because a dependency is slow or unavailable.
+- Map direct callers and affected journeys before the experiment. Observe downstream effects, waiting, retries, and secondary failures with correlated evidence.
+- Do not assume impact ends at the service receiving the fault. Interconnected services make both the learning and the containment challenge greater.
+
+## 74. Automated chaos engineering
+
+- Repeat small, mature experiments to catch resilience regressions after deployments, configuration changes, and dependency changes.
+- Require bounded scope, measurable outcomes, automated safeguards, reliable rollback, and a process for acting on failed tests.
+- Automated experiments are good at rechecking **specific technical properties**. Game days remain useful for human communication, ownership, and broader incident response.
+- Automation repeats whatever was designed. It does not make an ambiguous or unsafe experiment safe.
+
+## 75. Chaos experiment scorecard
+
+| Dimension | Question |
+|---|---|
+| **Hypothesis** | Did actual behavior match the expected response? |
+| **Propagation** | Which services experienced secondary effects? |
+| **Containment** | Did the blast radius exceed the intended scope? |
+| **Recovery** | How long did normal behavior take to return? Was recovery automatic or manual? |
+| **User impact** | Could users still complete critical journeys, and what happened to the SLIs? |
+| **Detection and response** | Did telemetry explain the fault? Did alerts and runbooks help? |
+| **Next priority** | Which discovered weakness has the largest potential user impact? |
+
+Do not score experiments only as “the application stayed up.” It may have remained technically online while users experienced unacceptable latency, failures, or slow recovery.
+
+---
+
+# Bringing It All Together
+
+## 76. The complete operational resilience loop
+
+1. **Observe:** Use metrics for trends, logs for details, and traces for request paths.
+2. **Define:** Choose user-centered SLIs and set explicit SLOs.
+3. **Budget:** Derive allowed unreliability and make it part of release and investment decisions.
+4. **Alert:** Page on meaningful user symptoms or dangerous burn when humans can help.
+5. **Respond:** Use context, grouping, ownership, runbooks, and correlated evidence to restore service.
+6. **Test:** Use bounded experiments and game days to verify architecture and response.
+7. **Improve:** Convert evidence into fixes, better telemetry, better runbooks, and repeatable tests.
+
+## 77. End-to-end incident walkthrough: slow checkout
+
+| Stage | What the responder does |
+|---|---|
+| **Detect** | Identify the drop in successful, timely checkouts. Evaluate whether burn justifies paging. |
+| **Scope** | Use metrics to find onset, magnitude, affected regions or clients, and changes in request or error rates. |
+| **Find individual evidence** | Bring up an affected trace or request record. Use its shared ID to retrieve related structured logs. |
+| **Locate the bottleneck** | Compare spans. The inventory database query, not payment, consumes most of the time in the course example. |
+| **Recover** | Choose mitigation based on confirmed evidence. Verify checkout success and latency recover and burn becomes sustainable. Do not rely only on a green host health check. |
+| **Review** | Check page timing, duplicates, runbook usefulness, ownership, and escalation. |
+| **Retest** | Turn the weakness into a limited inventory dependency experiment with a hypothesis, safeguards, and success criteria. |
+| **Close the loop** | Fix any remaining propagation or visibility gaps and rerun the test to demonstrate the improvement. |
+
+## 78. Architect decision framework
+
+| Design decision | What to evaluate |
+|---|---|
+| **What questions must telemetry answer?** | What must responders know about users, request paths, and dependencies after an unexpected failure? |
+| **Where is detailed telemetry worth the cost?** | Balance cardinality, sampling, retention, indexing, resource overhead, and investigative value. |
+| **How should the stack be assembled?** | Compare specialized, unified, managed, and self-hosted platforms against skills, cost, control, and integration burden. |
+| **Where should the instrumentation boundary sit?** | Use stable context and telemetry conventions, such as OpenTelemetry, so the backend can evolve separately. |
+| **Which user journeys need objectives?** | Protect distinct critical paths instead of hiding them behind one aggregate figure. |
+| **How much reliability is worth paying for?** | Set user-relevant targets and agree on how budget consumption changes release risk and investment. |
+| **When should a human be paged?** | Require immediate action and meaningful impact or imminent risk. Give enough context to start. |
+| **How will resilience be demonstrated?** | Test hypotheses with bounded faults, automatic stops, rollback, and game days where human coordination matters. |
+| **How will learning become permanent?** | Assign fixes, maintain runbooks and telemetry, and automate proven experiments to catch regressions. |
+
+## 79. Interview and design-review worksheet: all 18 prompts
+
+1. **How does observability differ from monitoring?** Monitoring checks known conditions. Observability lets engineers investigate unanticipated behavior using signals already emitted.
+2. **Users report intermittent slowness, but CPU and memory look healthy. What is missing?** User-facing latency or error SLIs, plus correlated logs and traces to expose the affected request path.
+3. **Why can metrics reveal a problem but not explain it?** Aggregation hides individual errors, request details, and execution paths.
+4. **Why use structured logs?** Machine-readable fields enable reliable parsing, querying, grouping, and correlation across services.
+5. **What problem does a correlation ID solve?** It connects events belonging to one interaction across services, instead of relying on timestamps alone.
+6. **Why is high cardinality dangerous?** Unique label combinations multiply time series, increasing storage and query load. Put unique IDs in logs and traces.
+7. **What does Prometheus's pull model change?** Prometheus owns periodic collection; the app exposes metrics instead of pushing every update. Scrape gaps remain possible.
+8. **Why use OpenTelemetry if you already selected a backend?** It reduces instrumentation coupling, leaving room to change destinations without rewriting all services.
+9. **What makes an SLI useful?** It is observable, aggregatable, and strongly tied to a meaningful user experience.
+10. **What does an SLO add?** A concrete target for that SLI over a specified window.
+11. **Why is the error budget useful beyond arithmetic?** It gives product and engineering a common rule for balancing release risk and reliability work.
+12. **Why are cause-based alerts often noisy?** A threshold crossing may neither harm users nor require action; a symptom or credible imminent risk is a stronger paging signal.
+13. **Why use multiple windows and burn rates?** To distinguish rapid budget loss from gradual sustained degradation without reacting to every temporary spike.
+14. **Why group duplicate or related alerts?** One underlying failure may generate many downstream symptoms. Grouping protects attention while preserving evidence.
+15. **What separates chaos engineering from randomly breaking production?** A hypothesis, measurable criteria, a bounded blast radius, observability, and tested stop and rollback mechanisms.
+16. **Why are game days broader than automated fault injection?** They test ownership, communication, escalation, documentation, and human decisions as well as technical behavior.
+17. **What should happen after a chaos experiment?** Record findings, fix weaknesses, improve telemetry and runbooks, and repeat the test to verify the change.
+18. **What connects all five lectures?** A closed feedback loop from production evidence to reliability decisions, incident action, resilience testing, and improvement.
+
+## 80. Final revision: what to carry into a design interview
+
+- **Build the system so it can explain itself.** Make production evidence queryable, correlated, and sustainable at scale.
+- **Define reliability in terms users can feel.** Healthy components do not guarantee successful user journeys.
+- **Use error budgets to make trade-offs explicit.** The budget should change engineering priorities when reliability deteriorates.
+- **Protect the attention of responders.** An urgent page is justified by actionable impact, not by an unusual number alone.
+- **Assume components can fail.** Design for graceful degradation, limit propagation, and prove recovery with bounded experiments.
+- **Make learning permanent.** Incidents and game days matter when they produce concrete improvements and those improvements are verified.
+
+**One-sentence answer:** Instrument the system so you can explain unexpected behavior, define which user outcomes to protect, page on actionable risk, and use controlled failures to verify and improve resilience.
